@@ -20,7 +20,10 @@ pub struct FileWatcher {
 }
 
 impl FileWatcher {
-    pub fn new(watch_path: PathBuf, event_tx: mpsc::Sender<LocalFsEvent>) -> Result<Self, WatchError> {
+    pub fn new(
+        watch_path: PathBuf,
+        event_tx: mpsc::Sender<LocalFsEvent>,
+    ) -> Result<Self, WatchError> {
         Ok(Self {
             watch_path,
             watcher: None,

@@ -59,7 +59,7 @@ O Amazon S3 Drive é uma aplicação desktop que cria um drive virtual no comput
 4. WHEN um arquivo é movido entre diretórios na Pasta_Local, THE Sync_Engine SHALL copiar o objeto para o novo caminho no S3_Bucket e excluir o objeto original em até 30 segundos
 5. WHEN um arquivo conhecido é excluído da Pasta_Local em modo bidirecional, THE Sync_Engine SHALL apresentar uma revisão persistida para restaurar o arquivo ou confirmar a exclusão no S3_Bucket, preservando uma cópia para recuperação antes da remoção
 6. WHEN um arquivo maior que 100MB é enviado, THE S3_Client SHALL utilizar multipart upload com partes de no mínimo 5MB cada, exceto a última parte
-7. IF uma transferência de upload é interrompida, THEN THE Sync_Engine SHALL retomar o upload a partir da última parte concluída com sucesso em até 3 tentativas, mantendo o estado de retomada por no máximo 24 horas
+7. IF uma transferência de upload é interrompida, THEN THE Sync_Engine SHALL retomar o upload a partir da última parte concluída com sucesso em até 3 tentativas, mantendo o estado de retomada por no máximo 24 horas. A retomada exige a mesma chave, caminho local, tamanho, data de modificação e conteúdo. Se o registro estiver vencido ou a origem não puder ser confirmada, o cliente deve iniciar um novo upload. Se detectar mudança durante o envio, deve interromper a tentativa antes de concluir o multipart.
 8. WHEN um upload falha após 3 tentativas consecutivas, THE Sync_Engine SHALL marcar o arquivo com estado `erro` e notificar o usuário com o nome do arquivo e a descrição do erro
 9. IF a exclusão do objeto original no S3_Bucket falhar após uma operação de renomeação ou movimentação bem-sucedida, THEN THE Sync_Engine SHALL preservar ambos os objetos no S3_Bucket, marcar a operação como `erro` e notificar o usuário
 
@@ -71,8 +71,8 @@ O Amazon S3 Drive é uma aplicação desktop que cria um drive virtual no comput
 
 #### Critérios de Aceitação
 
-1. WHEN um objeto é criado no S3_Bucket por uma fonte externa, THE Sync_Engine SHALL baixar o arquivo para a Pasta_Local em até 60 segundos após a detecção, substituindo qualquer versão local existente
-2. WHEN um objeto é modificado no S3_Bucket por uma fonte externa, THE Sync_Engine SHALL baixar a versão atualizada para a Pasta_Local em até 60 segundos após a detecção, substituindo o arquivo local existente
+1. WHEN um objeto é criado no S3_Bucket por uma fonte externa, THE Sync_Engine SHALL baixar o arquivo para a Pasta_Local em até 60 segundos após a detecção, preservando uma versão local divergente para revisão
+2. WHEN um objeto é modificado no S3_Bucket por uma fonte externa, THE Sync_Engine SHALL baixar a versão atualizada para a Pasta_Local em até 60 segundos após a detecção, respeitando as pausas e revisões pendentes. Antes de publicar o download, conferir se o arquivo local foi editado ou excluído, inclusive em operações recuperadas após reinício.
 3. WHEN um objeto conhecido é excluído do S3_Bucket por uma fonte externa em modo bidirecional, THE Sync_Engine SHALL apresentar uma revisão persistida para restaurar o objeto ou confirmar a remoção local, sinalizando conflito se o conteúdo local mudou e preservando uma cópia antes de remover
 4. THE Sync_Engine SHALL verificar alterações no S3_Bucket em intervalos de no máximo 60 segundos utilizando polling da API S3
 5. IF um download é interrompido, THEN THE Sync_Engine SHALL retomar o download em até 3 tentativas com intervalo de 10 segundos entre cada tentativa
@@ -128,6 +128,8 @@ O Amazon S3 Drive é uma aplicação desktop que cria um drive virtual no comput
 3. WHEN um conflito é detectado, THE Conflict_Resolver SHALL notificar o usuário com o nome do arquivo, data de modificação de cada versão no formato `AAAA-MM-DD HH:MM:SS UTC` e tamanho de cada versão em bytes
 4. IF o timestamp de última modificação local diferir do timestamp da última sincronização bem-sucedida E o ETag do objeto S3 diferir do ETag registrado na última sincronização, THEN THE Conflict_Resolver SHALL classificar a situação como conflito
 5. IF a cópia de conflito não puder ser salva na Pasta_Local, THEN THE Conflict_Resolver SHALL preservar a versão local, cancelar a sincronização do arquivo afetado e registrar a falha com o nome do arquivo e o motivo do erro
+6. O envio de sincronização só pode criar uma chave ausente ou substituir a revisão registrada na última sincronização ou escolhida na resolução de conflito. A condição deve valer também na conclusão do multipart.
+7. Se a revisão remota mudar, preservar os arquivos divergentes e aguardar a escolha do usuário. Se houver nova alteração depois da escolha, exigir nova revisão. Uma exclusão remota de arquivo conhecido no modo bidirecional exige revisão de exclusão.
 
 ---
 
@@ -139,7 +141,7 @@ O Amazon S3 Drive é uma aplicação desktop que cria um drive virtual no comput
 
 1. THE Status_Monitor SHALL atribuir a cada arquivo um dos seguintes estados: `pendente` ao ser enfileirado, `sincronizando` ao iniciar a transferência, `sincronizado` ao concluir com sucesso, ou `erro` ao falhar
 2. THE Status_Monitor SHALL exibir um ícone na área de notificação do sistema operacional indicando o estado geral de sincronização do drive, com precedência: `erro` > `sincronizando`/`pendente` > `sincronizado`
-3. IF todos os arquivos estiverem com estado `sincronizado`, THEN THE Status_Monitor SHALL exibir o ícone de bandeja no estado "em dia"
+3. A interface e a bandeja só devem indicar “Atualizado” ou “Em dia” com o motor ativo, conexão disponível, verificação concluída com sucesso e sem transferências, erros, conflitos, revisões de exclusão ou operações pendentes, em processamento ou com falha.
 4. WHILE arquivos estão com estado `sincronizando` ou `pendente`, THE Status_Monitor SHALL exibir um ícone animado de sincronização na área de notificação
 5. WHEN um erro de sincronização ocorre, THE Status_Monitor SHALL exibir o ícone de erro na área de notificação
 6. WHEN um erro de sincronização ocorre, THE Status_Monitor SHALL registrar os detalhes do erro em arquivo de log contendo: nome do arquivo, tipo de erro e timestamp com precisão de segundos
@@ -147,6 +149,10 @@ O Amazon S3 Drive é uma aplicação desktop que cria um drive virtual no comput
 8. Durante a sincronização, **Sincronizar agora** solicita uma conferência do S3 sem aguardar o próximo intervalo. O intervalo padrão para novas configurações é de 60 segundos.
 9. A tela de arquivos e a atividade dos buckets adicionais devem exibir o bucket e o prefixo, o horário da última sincronização registrada de um arquivo, o número de arquivos em andamento e o número de arquivos que precisam de atenção.
 10. O filtro **Precisa de atenção** deve reunir erros, conflitos e exclusões pendentes do bucket selecionado, contando cada chave uma única vez. As ações de revisão permanecem disponíveis mesmo quando a chave não aparece na lista de arquivos monitorados.
+11. Exibir o horário da última verificação bem-sucedida da sessão separadamente do horário de sincronização de arquivo. Preservar esse horário quando uma conferência falhar e sinalizar a falha até nova verificação. Na ausência de resposta do motor, exibir estado indisponível.
+12. Uma listagem incompleta ou com paginação inválida não pode confirmar a sincronização nem servir de base para inferir exclusões.
+13. Antes de aplicar um lote automático, pausar a sincronização afetada quando houver mudanças em 20 ou mais arquivos já registrados, ou em pelo menos 5 arquivos que representem 30% ou mais do conjunto registrado. Contar cada chave uma vez por lote. A carga inicial de arquivos novos não entra na contagem.
+14. A pausa deve sobreviver à reinicialização. Exibir no bucket afetado a origem do lote, quantidades e exemplos. Só liberar o lote após ação explícita e nova conferência da revisão apresentada. Uma mudança no lote exige nova revisão. A liberação não substitui a confirmação das exclusões bidirecionais ou a resolução de conflitos.
 
 ---
 
@@ -162,6 +168,7 @@ O Amazon S3 Drive é uma aplicação desktop que cria um drive virtual no comput
 4. IF uma operação offline enfileirada conflita com uma mudança detectada no S3_Bucket após a reconexão, THEN THE Conflict_Resolver SHALL aplicar as regras de resolução de conflitos definidas no Requisito 6
 5. WHEN o Queue_Manager atinge o limite de 10.000 operações, THE Queue_Manager SHALL rejeitar novas operações de sincronização e notificar o usuário que o limite da fila foi atingido
 6. IF uma operação enfileirada falha durante o processamento pós-reconexão, THEN THE Sync_Engine SHALL registrar a falha com o nome do arquivo e o motivo do erro, remover a operação da fila e continuar processando as operações restantes
+7. Ao tentar novamente uma operação com falha, usar a operação persistida, preservando direção, chave, caminho e parâmetros. A tentativa em lote deve incluir falhas registradas no SQLite mesmo depois de reiniciar o aplicativo.
 
 ---
 
@@ -237,3 +244,13 @@ O Amazon S3 Drive é uma aplicação desktop que cria um drive virtual no comput
 1. O aplicativo inicia em inglês (Estados Unidos) quando não há uma preferência válida salva.
 2. O seletor de idioma na barra lateral oferece inglês e português (Brasil). A escolha persiste entre sessões e é aplicada à interface e à bandeja do sistema.
 3. Os textos do aplicativo nos diálogos nativos, avisos e erros seguem o idioma escolhido. Registros históricos e mensagens fornecidas por serviços externos mantêm o texto de origem.
+
+### Requisito 16 — Múltiplas contas e sincronizações
+
+1. Permitir cadastrar múltiplas conexões AWS com nome e credenciais próprias armazenadas no cofre do sistema, sem limite artificial de contas ou buckets.
+2. Cada sincronização associa uma conexão, bucket, prefixo opcional, pasta local exclusiva e direção; possui fila, histórico, estado e controles independentes.
+3. Sincronizações de contas e buckets diferentes podem executar simultaneamente. Selecionar uma atividade não pausa as outras.
+4. Ao atualizar credenciais de uma conexão AWS, verificar que pertencem à mesma conta. Outra conta deve ser cadastrada como nova conexão, preservando os vínculos existentes.
+5. Atualizar credenciais pausa somente as sincronizações da conexão alterada; elas usam as novas chaves no próximo início.
+6. Migrar instalações existentes para a conexão legada sem alterar suas pastas, histórico ou fila, nem exigir conexão de rede durante a migração.
+7. Impedir pastas locais sobrepostas e destinos remotos sobrepostos no mesmo endpoint/bucket. Não apagar arquivos locais ou objetos remotos ao cadastrar conexões ou vínculos.

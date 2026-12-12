@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "amazon-s3-drive"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -65,6 +65,7 @@ dependencies = [
  "aws-sdk-cloudformation",
  "aws-sdk-costexplorer",
  "aws-sdk-s3",
+ "aws-sdk-sts",
  "chrono",
  "dirs 5.0.1",
  "glob",

@@ -9,16 +9,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 pub fn compute_global_state(states: &[SyncState]) -> GlobalSyncState {
-    if states.iter().any(|s| matches!(s, SyncState::Error(_))) {
-        GlobalSyncState::Error
-    } else if states
-        .iter()
-        .any(|s| matches!(s, SyncState::Syncing | SyncState::Pending))
-    {
-        GlobalSyncState::Syncing
-    } else {
-        GlobalSyncState::UpToDate
+    summarize(states.iter())
+}
+
+fn summarize<'a>(states: impl Iterator<Item = &'a SyncState>) -> GlobalSyncState {
+    let mut result = GlobalSyncState::UpToDate;
+    for state in states {
+        match state {
+            SyncState::Error(_) => return GlobalSyncState::Error,
+            SyncState::Syncing | SyncState::Pending => result = GlobalSyncState::Syncing,
+            SyncState::Synced => {}
+        }
     }
+    result
 }
 
 #[derive(Clone)]
@@ -71,8 +74,24 @@ impl StatusMonitor {
 
         if changed {
             match state {
-                SyncState::Synced => self.write_log("INFO", "SyncEngine", key, tr("Transfer complete (Synced)", "Transferência concluída (Synced)")),
-                SyncState::Syncing => self.write_log("INFO", "SyncEngine", key, tr("Transfer started (Syncing)", "Transferência iniciada (Syncing)")),
+                SyncState::Synced => self.write_log(
+                    "INFO",
+                    "SyncEngine",
+                    key,
+                    tr(
+                        "Transfer complete (Synced)",
+                        "Transferência concluída (Synced)",
+                    ),
+                ),
+                SyncState::Syncing => self.write_log(
+                    "INFO",
+                    "SyncEngine",
+                    key,
+                    tr(
+                        "Transfer started (Syncing)",
+                        "Transferência iniciada (Syncing)",
+                    ),
+                ),
                 SyncState::Pending => {}
                 SyncState::Error(_) => {}
             }
@@ -104,8 +123,7 @@ impl StatusMonitor {
             }
         }
         let map = self.states.read().unwrap();
-        let states: Vec<SyncState> = map.values().map(|fs| fs.state.clone()).collect();
-        compute_global_state(&states)
+        summarize(map.values().map(|file| &file.state))
     }
 
     /// Registra detalhes do erro em arquivo de log com precisão de segundos (Requisito 7.6)

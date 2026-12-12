@@ -5,6 +5,7 @@ import { runSyncCommand } from "../syncCommands";
 import {
   AppConfig,
   AwsCredentials,
+  CredentialsSaveResult,
   ValidationError,
   validateCredentialsFormat,
 } from "../types";
@@ -169,10 +170,11 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
     }
 
     try {
-      await invoke("save_credentials", { creds: syncedCreds });
+      await invoke<CredentialsSaveResult>("save_credentials", { creds: syncedCreds });
       setCredentialsSaved(true);
       setValidationErrors([]);
       setCreds((previous) => ({ ...previous, access_key_id: "", secret_access_key: "", session_token: "" }));
+      useSyncStore.getState().setSyncRunning(false);
       setStatusMessage(t("Credentials saved to the system keyring."));
       return true;
     } catch (e) {
@@ -194,9 +196,12 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
     }
     setIsSaving(true);
     try {
+      if (credentialsEdited) {
+        const result = await handleSaveCredentials();
+        if (!result) return false;
+      }
       if (!await handleSaveConfig(config)) return false;
-      if (credentialsEdited && !await handleSaveCredentials()) return false;
-      setStatusMessage(t("Changes saved."));
+      setStatusMessage(t(credentialsEdited ? "Credentials updated. Sync is paused. Start sync to use the new credentials." : "Changes saved."));
       return true;
     } finally {
       setIsSaving(false);
@@ -409,6 +414,24 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
         </div>
       )}
 
+      <div className="settings-tools">
+      {!firstSetup && <select aria-label={t("Go to section")} defaultValue="" onChange={event => {
+        const section = document.getElementById(event.target.value);
+        event.target.value = "";
+        if (!section) return;
+        const advanced = section.closest("details");
+        if (advanced) advanced.open = true;
+        section.focus({ preventScroll: true });
+        section.scrollIntoView({ block: "start" });
+      }}>
+        <option value="" disabled>{t("Go to section")}</option>
+        <option value="prefs-connection">{t("Connection")}</option>
+        <option value="prefs-auth">{t("Authentication")}</option>
+        <option value="prefs-folder">{t("Folder and direction")}</option>
+        <option value="prefs-transfer">{t("Transfers and storage")}</option>
+        <option value="prefs-ignore">{t("Ignore Rules")}</option>
+        <option value="prefs-notifications">{t("Notifications")}</option>
+      </select>}
       <div className="settings-save-state" role="status">
         {isDirty ? t("Unsaved changes") : firstSetup ? t("Complete these steps to set up sync") : t("All changes are saved")}
         {isDirty && <button type="button" className="btn-compact" disabled={busy} onClick={() => {
@@ -417,12 +440,13 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
           setValidationErrors([]); setErrorBanner(null); setStatusMessage(null);
         }}>{t("Discard changes")}</button>}
       </div>
+      </div>
       <div className="settings-scroll">
         {firstSetup && <ol className="setup-steps" aria-label={t("Initial setup steps")}>
           {[t("Connection"), t("Folder and direction"), t("Review and start")].map((label, index) => <li key={label} aria-current={setupStep === index ? "step" : undefined}>{index + 1}. {label}</li>)}
         </ol>}
         <fieldset className="settings-fields" disabled={busy}>
-        <section className="settings-group" hidden={firstSetup && setupStep !== 0}>
+        <section id="prefs-connection" tabIndex={-1} className="settings-group" hidden={firstSetup && setupStep !== 0}>
           <div className="settings-group-header">{t("S3 CONNECTION")}</div>
           <div className="prop-row">
             <div className="prop-label-col">
@@ -546,7 +570,7 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
         </section>
 
         {/* Bloco 2: Credenciais AWS */}
-        <section className="settings-group" hidden={firstSetup && setupStep !== 0}>
+        <section id="prefs-auth" tabIndex={-1} className="settings-group" hidden={firstSetup && setupStep !== 0}>
           <div className="settings-group-header">
             <span>{t("AWS AUTHENTICATION (SYSTEM KEYRING)")}</span>
             <div className="header-inline-actions">
@@ -566,6 +590,7 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
             <div className="prop-label-col">
               <label htmlFor="use_iam_role">{t("Authentication Mode")}</label>
               <span className="prop-sub">{t("Environment IAM role or access keys")}</span>
+              <p className="prop-sub">{t("Update keys for this connection here. To use another AWS account, add a connection in Connections and syncs.")}</p>
             </div>
             <div className="prop-control-col">
               <label htmlFor="use_iam_role" className="check-inline">
@@ -683,7 +708,7 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
           )}
         </section>
 
-        <section className="settings-group" hidden={firstSetup && setupStep !== 1}>
+        <section id="prefs-folder" tabIndex={-1} className="settings-group" hidden={firstSetup && setupStep !== 1}>
           <div className="settings-group-header">{t("FOLDER AND DIRECTION")}</div>
           <div className="prop-row">
             <div className="prop-label-col">
@@ -804,7 +829,7 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
         )}
         <details className="settings-advanced" hidden={firstSetup && setupStep !== 2}>
           <summary>{t("Advanced sync settings")}</summary>
-          <section className="settings-group">
+          <section id="prefs-transfer" tabIndex={-1} className="settings-group">
             <div className="settings-group-header">{t("TRANSFERS AND STORAGE")}</div>
           <div className="prop-row">
             <div className="prop-label-col">
@@ -991,7 +1016,7 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
           </div>
           </section>
         {/* Bloco 3: Filtros de Exclusão Glob */}
-        <section className="settings-group">
+        <section id="prefs-ignore" tabIndex={-1} className="settings-group">
           <div className="settings-group-header">
             {t("EXCLUSION FILTERS (GLOB PATTERNS)")}
           </div>
@@ -1070,7 +1095,7 @@ export const ConfigurationPage: React.FC<ConfigurationPageProps> = ({
         </section>
 
         {/* Bloco 4: Notificações */}
-        <section className="settings-group">
+        <section id="prefs-notifications" tabIndex={-1} className="settings-group">
           <div className="settings-group-header">{t("EVENTS & NOTIFICATIONS")}</div>
 
           <div className="prop-row">

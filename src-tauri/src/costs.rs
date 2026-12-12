@@ -11,6 +11,23 @@ use serde_json::Value;
 use std::time::Duration;
 
 #[derive(Serialize)]
+pub struct TransferUsage {
+    pub month: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub started_at: Option<String>,
+}
+
+pub fn transfer_scope(config: &crate::models::AppConfig) -> String {
+    serde_json::to_string(&(
+        config.endpoint_url.as_deref().unwrap_or(""),
+        &config.aws_region,
+        &config.bucket_name,
+    ))
+    .unwrap()
+}
+
+#[derive(Serialize)]
 pub struct PriceTier {
     start_gb: f64,
     end_gb: Option<f64>,
@@ -86,7 +103,12 @@ pub async fn public_prices(region: &str, storage_class: &str) -> Result<PublicPr
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
-        .map_err(|_| tr("Could not start the rate lookup.", "Não foi possível iniciar a consulta de tarifas."))?;
+        .map_err(|_| {
+            tr(
+                "Could not start the rate lookup.",
+                "Não foi possível iniciar a consulta de tarifas.",
+            )
+        })?;
     let (s3, data_transfer) = tokio::try_join!(
         load_offer(&client, "AmazonS3", region),
         load_offer(&client, "AWSDataTransfer", region),
@@ -126,11 +148,19 @@ async fn load_offer(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|_| tr("The AWS price list is unavailable.", "Catálogo de tarifas da AWS indisponível."))?;
-    response
-        .json()
-        .await
-        .map_err(|_| tr("The AWS price list is invalid.", "Catálogo de tarifas da AWS inválido.").into())
+        .map_err(|_| {
+            tr(
+                "The AWS price list is unavailable.",
+                "Catálogo de tarifas da AWS indisponível.",
+            )
+        })?;
+    response.json().await.map_err(|_| {
+        tr(
+            "The AWS price list is invalid.",
+            "Catálogo de tarifas da AWS inválido.",
+        )
+        .into()
+    })
 }
 
 #[derive(Serialize)]
@@ -201,10 +231,7 @@ pub async fn monthly_spend(creds: Option<AwsCredentials>) -> Result<MonthlySpend
         fetched_at: Utc::now().to_rfc3339(),
         start,
         end_exclusive: end,
-        estimated: result
-            .results_by_time()
-            .iter()
-            .any(|p| p.estimated()),
+        estimated: result.results_by_time().iter().any(|p| p.estimated()),
         partial: result
             .next_page_token()
             .is_some_and(|token| !token.is_empty()),

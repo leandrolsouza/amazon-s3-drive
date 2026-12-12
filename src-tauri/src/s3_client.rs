@@ -1,8 +1,8 @@
-use crate::language::tr;
 use crate::config_parser::{parse_s3_endpoint, s3_endpoint_error};
 use crate::db::Database;
+use crate::language::tr;
 use crate::models::{
-    AwsCredentials, CompletedPart, MultipartState, PartRange, S3Error, S3ObjectInfo,
+    AwsCredentials, CompletedPart, MultipartSource, MultipartState, PartRange, S3Error, S3ObjectInfo,
     S3ObjectVersion,
 };
 use aws_credential_types::Credentials;
@@ -14,7 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
@@ -44,6 +44,105 @@ pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
 pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024; // 8 MB
 pub const MULTIPART_THRESHOLD: u64 = 100 * 1024 * 1024; // 100 MB
 
+#[derive(Clone, Copy)]
+pub(crate) enum UploadGuard<'a> {
+    Unconditional,
+    Restore,
+    Sync(Option<&'a str>),
+}
+
+impl UploadGuard<'_> {
+    fn if_match(self) -> Option<String> {
+        match self {
+            Self::Sync(Some(etag)) => Some(format!("\"{}\"", normalize_etag(etag))),
+            _ => None,
+        }
+    }
+
+    fn if_none_match(self) -> Option<String> {
+        matches!(self, Self::Restore | Self::Sync(None)).then(|| "*".into())
+    }
+
+    fn permits(self, current: Option<&MockObject>) -> bool {
+        match self {
+            Self::Unconditional => true,
+            Self::Restore | Self::Sync(None) => current.is_none(),
+            Self::Sync(Some(etag)) => {
+                current.is_some_and(|obj| normalize_etag(&obj.etag) == normalize_etag(etag))
+            }
+        }
+    }
+
+    fn rejected(self, status: Option<u16>) -> bool {
+        match status {
+            Some(409 | 412) => !matches!(self, Self::Unconditional),
+            Some(404) => matches!(self, Self::Sync(Some(_))),
+            _ => false,
+        }
+    }
+}
+
+fn source_changed() -> S3Error {
+    S3Error::MultipartInvalid(
+        tr("File changed during upload.", "O arquivo mudou durante o envio.").into(),
+    )
+}
+
+fn incomplete_listing() -> S3Error {
+    S3Error::Sdk(tr("Incomplete S3 listing.", "Listagem do S3 incompleta.").into())
+}
+
+fn next_page(
+    truncated: Option<bool>,
+    token: Option<&str>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<Option<String>, S3Error> {
+    if !truncated.ok_or_else(incomplete_listing)? {
+        return Ok(None);
+    }
+    let token = token
+        .filter(|value| !value.is_empty())
+        .ok_or_else(incomplete_listing)?;
+    if !seen.insert(token.to_owned()) {
+        return Err(incomplete_listing());
+    }
+    Ok(Some(token.to_owned()))
+}
+
+impl MultipartSource {
+    fn check_metadata(&self, path: &Path) -> Result<(), S3Error> {
+        let meta = fs::metadata(path).map_err(|e| S3Error::Io(e.to_string()))?;
+        if meta.len() != self.size || meta.modified().ok() != Some(self.modified) {
+            return Err(source_changed());
+        }
+        Ok(())
+    }
+}
+
+fn can_resume(
+    state: &MultipartState,
+    key: &str,
+    path: &Path,
+    source: &MultipartSource,
+    parts: &[PartRange],
+    now: DateTime<Utc>,
+) -> bool {
+    let age = now.signed_duration_since(state.created_at);
+    age >= Duration::zero()
+        && age < Duration::hours(24)
+        && state.s3_key == key
+        && !state.upload_id.is_empty()
+        && Path::new(&state.local_path) == path
+        && state.source.as_ref() == Some(source)
+        && state.completed_parts.len() <= parts.len()
+        && state.completed_parts.iter().zip(parts).all(|(done, part)| {
+            done.part_number == part.part_number
+                && done.byte_offset == part.offset
+                && done.size == part.size
+                && !done.etag.is_empty()
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct MockObject {
     pub bytes: Vec<u8>,
@@ -57,6 +156,7 @@ pub struct MockS3Backend {
     pub fail_auth: bool,
     pub corrupt_downloads: bool,
     pub multipart_uploads: Vec<(String, Vec<CompletedPart>)>,
+    pub aborted_uploads: Vec<String>,
     pub fail_delete: bool,
 }
 
@@ -227,6 +327,10 @@ impl S3Client {
         &self.bucket
     }
 
+    pub(crate) fn uses_network(&self) -> bool {
+        matches!(&self.backend, ClientBackend::Aws(_))
+    }
+
     /// Determina se o arquivo requer multipart (tamanho > 100 MB) — Requisito 2.6
     pub fn requires_multipart(file_size: u64) -> bool {
         file_size > MULTIPART_THRESHOLD
@@ -292,17 +396,31 @@ impl S3Client {
         use aws_sdk_s3::error::ProvideErrorMetadata;
 
         let ClientBackend::Aws(client) = &self.backend else {
-            return Err(S3Error::Sdk(tr("An AWS client is required.", "Cliente AWS necessário.").into()));
+            return Err(S3Error::Sdk(
+                tr("An AWS client is required.", "Cliente AWS necessário.").into(),
+            ));
         };
-        let mut pages = client.list_buckets().max_buckets(1000).into_paginator().send();
+        let mut pages = client
+            .list_buckets()
+            .max_buckets(1000)
+            .into_paginator()
+            .send();
         let mut buckets = Vec::new();
         while let Some(page) = pages.next().await {
             let page = page.map_err(|error| {
-                S3Error::Sdk(error.as_service_error().and_then(|err| err.code())
-                    .unwrap_or(tr("Could not list buckets.", "Falha ao listar os buckets.")).to_string())
+                S3Error::Sdk(
+                    error
+                        .as_service_error()
+                        .and_then(|err| err.code())
+                        .unwrap_or(tr("Could not list buckets.", "Falha ao listar os buckets."))
+                        .to_string(),
+                )
             })?;
             buckets.extend(page.buckets().iter().filter_map(|bucket| {
-                Some((bucket.name()?.to_owned(), bucket.bucket_region().map(str::to_owned)))
+                Some((
+                    bucket.name()?.to_owned(),
+                    bucket.bucket_region().map(str::to_owned),
+                ))
             }));
         }
         buckets.sort_unstable();
@@ -314,14 +432,23 @@ impl S3Client {
         use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 
         let ClientBackend::Aws(client) = &self.backend else {
-            return Err(S3Error::Sdk(tr("An AWS client is required.", "Cliente AWS necessário.").into()));
+            return Err(S3Error::Sdk(
+                tr("An AWS client is required.", "Cliente AWS necessário.").into(),
+            ));
         };
         // Em us-east-1, repetir CreateBucket em um bucket próprio pode alterar ACLs legadas.
         if region == "us-east-1" {
             match client.head_bucket().bucket(&self.bucket).send().await {
-                Err(error) if error.raw_response().is_some_and(|r| r.status().as_u16() == 404) => {}
+                Err(error)
+                    if error
+                        .raw_response()
+                        .is_some_and(|r| r.status().as_u16() == 404) => {}
                 _ => return Err(S3Error::Sdk(
-                    tr("The name is already in use or its availability could not be confirmed.", "O nome já está em uso ou não foi possível confirmar sua disponibilidade.").into(),
+                    tr(
+                        "The name is already in use or its availability could not be confirmed.",
+                        "O nome já está em uso ou não foi possível confirmar sua disponibilidade.",
+                    )
+                    .into(),
                 )),
             }
         }
@@ -354,6 +481,7 @@ impl S3Client {
             ClientBackend::Aws(client) => {
                 let mut result = Vec::new();
                 let mut continuation_token: Option<String> = None;
+                let mut seen = std::collections::HashSet::new();
 
                 loop {
                     let mut req = client.list_objects_v2().bucket(&self.bucket);
@@ -367,7 +495,7 @@ impl S3Client {
                     let resp = req.send().await.map_err(|e| S3Error::Sdk(e.to_string()))?;
 
                     for obj in resp.contents() {
-                        if let Some(key) = obj.key() {
+                        if let Some(key) = obj.key().filter(|key| !key.is_empty()) {
                             let etag = obj.e_tag().map(normalize_etag).unwrap_or_default();
                             let size = obj.size().unwrap_or(0).max(0) as u64;
                             let last_modified = obj
@@ -383,16 +511,19 @@ impl S3Client {
                                 size,
                                 last_modified,
                             });
+                        } else {
+                            return Err(incomplete_listing());
                         }
                     }
 
-                    if resp.is_truncated().unwrap_or(false) {
-                        if let Some(next_token) = resp.next_continuation_token() {
-                            continuation_token = Some(next_token.to_string());
-                            continue;
-                        }
+                    continuation_token = next_page(
+                        resp.is_truncated(),
+                        resp.next_continuation_token(),
+                        &mut seen,
+                    )?;
+                    if continuation_token.is_none() {
+                        break;
                     }
-                    break;
                 }
 
                 Ok(result)
@@ -516,7 +647,9 @@ impl S3Client {
             ClientBackend::Mock(mock) => {
                 let mut guard = mock.lock().unwrap();
                 if guard.fail_delete {
-                    return Err(S3Error::Sdk(tr("Could not delete the object.", "Falha ao excluir o objeto.").into()));
+                    return Err(S3Error::Sdk(
+                        tr("Could not delete the object.", "Falha ao excluir o objeto.").into(),
+                    ));
                 }
                 if guard.objects.get(key).map(|o| normalize_etag(&o.etag))
                     != Some(normalize_etag(etag))
@@ -534,7 +667,10 @@ impl S3Client {
     }
 
     pub(crate) async fn copy_object_matching(
-        &self, src: &str, dst: &str, etag: Option<&str>,
+        &self,
+        src: &str,
+        dst: &str,
+        etag: Option<&str>,
     ) -> Result<(), S3Error> {
         match &self.backend {
             ClientBackend::Aws(client) => {
@@ -553,7 +689,9 @@ impl S3Client {
                     .bucket(&self.bucket)
                     .copy_source(copy_source)
                     .key(dst)
-                    .set_copy_source_if_match(etag.map(|tag| format!("\"{}\"", normalize_etag(tag))))
+                    .set_copy_source_if_match(
+                        etag.map(|tag| format!("\"{}\"", normalize_etag(tag))),
+                    )
                     .send()
                     .await
                     .map_err(|e| match e.raw_response().map(|r| r.status().as_u16()) {
@@ -579,18 +717,32 @@ impl S3Client {
     }
 
     pub async fn upload_file(&self, key: &str, path: &Path) -> Result<String, S3Error> {
-        self.put_file(key, path, false).await
+        self.put_file(key, path, UploadGuard::Unconditional)
+            .await
+            .map(|(etag, _)| etag)
     }
 
     pub(crate) async fn upload_if_absent(&self, key: &str, path: &Path) -> Result<String, S3Error> {
-        let size = fs::metadata(path).map_err(|err| S3Error::Io(err.to_string()))?.len();
+        let size = fs::metadata(path)
+            .map_err(|err| S3Error::Io(err.to_string()))?
+            .len();
         if Self::requires_multipart(size) {
-            return self.upload_parts(key, path, None, |_, _| {}, true).await;
+            return self
+                .upload_parts(key, path, None, |_, _| {}, UploadGuard::Restore)
+                .await
+                .map(|(etag, _)| etag);
         }
-        self.put_file(key, path, true).await
+        self.put_file(key, path, UploadGuard::Restore)
+            .await
+            .map(|(etag, _)| etag)
     }
 
-    async fn put_file(&self, key: &str, path: &Path, create_only: bool) -> Result<String, S3Error> {
+    pub(crate) async fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        condition: UploadGuard<'_>,
+    ) -> Result<(String, String), S3Error> {
         let bytes = fs::read(path).map_err(|e| S3Error::Io(e.to_string()))?;
         self.apply_bandwidth_throttle(bytes.len() as u64).await;
         let computed_etag = compute_md5_bytes(&bytes);
@@ -603,24 +755,30 @@ impl S3Client {
                     .bucket(&self.bucket)
                     .key(key)
                     .storage_class(self.sdk_storage_class())
-                    .set_if_none_match(create_only.then(|| "*".to_string()))
+                    .set_if_match(condition.if_match())
+                    .set_if_none_match(condition.if_none_match())
                     .body(body);
                 if self.server_side_encryption {
                     req = req.server_side_encryption(ServerSideEncryption::Aes256);
                 }
-                let resp = req.send().await.map_err(|e| match e.raw_response().map(|r| r.status().as_u16()) {
-                    Some(409 | 412) if create_only => S3Error::PreconditionFailed,
-                    _ => S3Error::Sdk(e.to_string()),
+                let resp = req.send().await.map_err(|e| {
+                    match e.raw_response().map(|r| r.status().as_u16()) {
+                        status if condition.rejected(status) => S3Error::PreconditionFailed,
+                        _ => S3Error::Sdk(e.to_string()),
+                    }
                 })?;
-                let etag = resp.e_tag().map(normalize_etag).unwrap_or(computed_etag);
-                Ok(etag)
+                let etag = resp
+                    .e_tag()
+                    .map(normalize_etag)
+                    .unwrap_or_else(|| computed_etag.clone());
+                Ok((etag, computed_etag))
             }
             ClientBackend::Mock(mock) => {
                 let mut guard = mock.lock().unwrap();
                 if guard.fail_auth {
                     return Err(S3Error::Auth("AccessDenied".to_string()));
                 }
-                if create_only && guard.objects.contains_key(key) {
+                if !condition.permits(guard.objects.get(key)) {
                     return Err(S3Error::PreconditionFailed);
                 }
                 guard.objects.insert(
@@ -631,7 +789,7 @@ impl S3Client {
                         last_modified: Utc::now(),
                     },
                 );
-                Ok(computed_etag)
+                Ok((computed_etag.clone(), computed_etag))
             }
         }
     }
@@ -656,17 +814,46 @@ impl S3Client {
     where
         F: FnMut(u64, u64),
     {
-        self.upload_parts(key, path, resume, on_progress, false).await
+        self.upload_parts(key, path, resume, on_progress, UploadGuard::Unconditional)
+            .await
+            .map(|(etag, _)| etag)
     }
 
-    async fn upload_parts<F>(
+    async fn discard_upload(&self, state: &MultipartState, condition: UploadGuard<'_>) {
+        match &self.backend {
+            ClientBackend::Aws(client) => {
+                let _ = client
+                    .abort_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(&state.s3_key)
+                    .upload_id(&state.upload_id)
+                    .send()
+                    .await;
+            }
+            ClientBackend::Mock(mock) => {
+                mock.lock()
+                    .unwrap()
+                    .aborted_uploads
+                    .push(state.upload_id.clone());
+            }
+        }
+        if let Some(db) = self
+            .db
+            .as_ref()
+            .filter(|_| !matches!(condition, UploadGuard::Restore))
+        {
+            let _ = db.delete_multipart_state(&state.s3_key);
+        }
+    }
+
+    pub(crate) async fn upload_parts<F>(
         &self,
         key: &str,
         path: &Path,
         resume: Option<MultipartState>,
         mut on_progress: F,
-        create_only: bool,
-    ) -> Result<String, S3Error>
+        condition: UploadGuard<'_>,
+    ) -> Result<(String, String), S3Error>
     where
         F: FnMut(u64, u64),
     {
@@ -674,10 +861,26 @@ impl S3Client {
         let file_size = metadata.len();
         let parts = Self::compute_parts(file_size, DEFAULT_PART_SIZE);
 
-        // Verificar estado de retomada (expira após 24 horas — Requisito 2.7)
+        let input = path.to_owned();
+        let source = MultipartSource {
+            size: file_size,
+            modified: metadata
+                .modified()
+                .map_err(|e| S3Error::Io(e.to_string()))?,
+            md5: tokio::task::spawn_blocking(move || compute_md5(&input))
+                .await
+                .map_err(|e| S3Error::Io(e.to_string()))??,
+        };
+        source.check_metadata(path)?;
         let now = Utc::now();
-        let valid_resume = resume
-            .filter(|state| now.signed_duration_since(state.created_at) < Duration::hours(24));
+        let valid_resume = match resume {
+            Some(state) if can_resume(&state, key, path, &source, &parts, now) => Some(state),
+            Some(state) if state.s3_key == key => {
+                self.discard_upload(&state, condition).await;
+                None
+            }
+            _ => None,
+        };
 
         let mut state = if let Some(existing) = valid_resume {
             existing
@@ -705,64 +908,80 @@ impl S3Client {
                 upload_id,
                 local_path: path.to_string_lossy().to_string(),
                 created_at: now,
+                source: Some(source.clone()),
                 completed_parts: Vec::new(),
             }
         };
 
-        let db = self.db.as_ref().filter(|_| !create_only);
+        let db = self
+            .db
+            .as_ref()
+            .filter(|_| !matches!(condition, UploadGuard::Restore));
         if let Some(db) = db {
             let _ = db.save_multipart_state(&state);
         }
 
-        let result = self.send_parts(key, path, parts, file_size, &mut state, &mut on_progress, create_only).await;
-        if create_only && result.is_err() {
-            if let ClientBackend::Aws(client) = &self.backend {
-                let _ = client.abort_multipart_upload()
-                    .bucket(&self.bucket).key(key).upload_id(&state.upload_id)
-                    .send().await;
-            }
-        }
-        if result.is_ok() {
+        let result = self
+            .send_parts(
+                key,
+                path,
+                parts,
+                file_size,
+                &mut state,
+                &mut on_progress,
+                condition,
+            )
+            .await;
+        if (matches!(condition, UploadGuard::Restore) && result.is_err())
+            || matches!(
+                result,
+                Err(S3Error::MultipartInvalid(_) | S3Error::PreconditionFailed)
+            )
+        {
+            self.discard_upload(&state, condition).await;
+        } else if result.is_ok() {
             if let Some(db) = db {
                 let _ = db.delete_multipart_state(key);
             }
         }
-        result
+        result.map(|etag| (etag, source.md5))
     }
 
     async fn send_parts(
-        &self, key: &str, path: &Path, parts: Vec<PartRange>, file_size: u64,
-        state: &mut MultipartState, on_progress: &mut impl FnMut(u64, u64), create_only: bool,
+        &self,
+        key: &str,
+        path: &Path,
+        parts: Vec<PartRange>,
+        file_size: u64,
+        state: &mut MultipartState,
+        on_progress: &mut impl FnMut(u64, u64),
+        condition: UploadGuard<'_>,
     ) -> Result<String, S3Error> {
-
         let mut file = File::open(path).map_err(|e| S3Error::Io(e.to_string()))?;
         let mut full_bytes_for_mock = Vec::new();
         let mut bytes_sent = 0u64;
+        let source = state.source.as_ref().ok_or_else(source_changed)?;
+        let mut digest = Md5::new();
+        let resumed = state.completed_parts.len();
 
-        for part in &parts {
-            if let Some(done) = state
-                .completed_parts
-                .iter()
-                .find(|cp| cp.part_number == part.part_number)
-            {
+        for (index, part) in parts.iter().enumerate() {
+            source.check_metadata(path)?;
+            let mut buf = vec![0u8; part.size as usize];
+            file.read_exact(&mut buf)
+                .map_err(|e| S3Error::Io(e.to_string()))?;
+            digest.update(&buf);
+            let local_md5 = compute_md5_bytes(&buf);
+            if index < resumed {
+                if state.completed_parts[index].local_md5 != local_md5 {
+                    return Err(source_changed());
+                }
                 if matches!(self.backend, ClientBackend::Mock(_)) {
-                    let mut buf = vec![0u8; part.size as usize];
-                    file.seek(SeekFrom::Start(part.offset))
-                        .map_err(|e| S3Error::Io(e.to_string()))?;
-                    file.read_exact(&mut buf)
-                        .map_err(|e| S3Error::Io(e.to_string()))?;
                     full_bytes_for_mock.extend_from_slice(&buf);
                 }
-                bytes_sent = bytes_sent.saturating_add(done.size);
+                bytes_sent = bytes_sent.saturating_add(part.size);
                 on_progress(bytes_sent, file_size);
                 continue;
             }
-
-            let mut buf = vec![0u8; part.size as usize];
-            file.seek(SeekFrom::Start(part.offset))
-                .map_err(|e| S3Error::Io(e.to_string()))?;
-            file.read_exact(&mut buf)
-                .map_err(|e| S3Error::Io(e.to_string()))?;
 
             let part_etag = match &self.backend {
                 ClientBackend::Aws(client) => {
@@ -779,15 +998,15 @@ impl S3Client {
                     resp.e_tag().map(normalize_etag).unwrap_or_default()
                 }
                 ClientBackend::Mock(_) => {
-                    let etag = compute_md5_bytes(&buf);
                     full_bytes_for_mock.extend_from_slice(&buf);
-                    etag
+                    local_md5.clone()
                 }
             };
 
             state.completed_parts.push(CompletedPart {
                 part_number: part.part_number,
                 etag: part_etag,
+                local_md5,
                 byte_offset: part.offset,
                 size: part.size,
             });
@@ -796,11 +1015,19 @@ impl S3Client {
             on_progress(bytes_sent, file_size);
             self.apply_bandwidth_throttle(part.size).await;
 
-            if let Some(db) = self.db.as_ref().filter(|_| !create_only) {
+            if let Some(db) = self
+                .db
+                .as_ref()
+                .filter(|_| !matches!(condition, UploadGuard::Restore))
+            {
                 let _ = db.save_multipart_state(state);
             }
         }
 
+        source.check_metadata(path)?;
+        if format!("{:x}", digest.finalize()) != source.md5 {
+            return Err(source_changed());
+        }
         let final_etag = match &self.backend {
             ClientBackend::Aws(client) => {
                 let sdk_parts: Vec<SdkCompletedPart> = state
@@ -824,11 +1051,12 @@ impl S3Client {
                     .key(key)
                     .upload_id(&state.upload_id)
                     .multipart_upload(completed_upload)
-                    .set_if_none_match(create_only.then(|| "*".to_string()))
+                    .set_if_match(condition.if_match())
+                    .set_if_none_match(condition.if_none_match())
                     .send()
                     .await
                     .map_err(|e| match e.raw_response().map(|r| r.status().as_u16()) {
-                        Some(409 | 412) if create_only => S3Error::PreconditionFailed,
+                        status if condition.rejected(status) => S3Error::PreconditionFailed,
                         _ => S3Error::Sdk(e.to_string()),
                     })?;
 
@@ -837,7 +1065,7 @@ impl S3Client {
             ClientBackend::Mock(mock) => {
                 let etag = compute_md5_bytes(&full_bytes_for_mock);
                 let mut guard = mock.lock().unwrap();
-                if create_only && guard.objects.contains_key(key) {
+                if !condition.permits(guard.objects.get(key)) {
                     return Err(S3Error::PreconditionFailed);
                 }
                 guard
@@ -865,20 +1093,29 @@ impl S3Client {
             return Ok(String::new());
         }
 
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_dir_exists(parent)?;
-            }
-        }
-
         let (temp, etag) = self.download_to_temp(key, dest).await?;
         temp.persist(dest).map_err(|e| S3Error::Io(e.to_string()))?;
         Ok(etag)
     }
 
     pub(crate) async fn download_to_temp(
-        &self, key: &str, dest: &Path,
+        &self,
+        key: &str,
+        dest: &Path,
     ) -> Result<(tempfile::NamedTempFile, String), S3Error> {
+        self.stage_download(key, dest)
+            .await
+            .map(|(temp, etag, _)| (temp, etag))
+    }
+
+    pub(crate) async fn stage_download(
+        &self,
+        key: &str,
+        dest: &Path,
+    ) -> Result<(tempfile::NamedTempFile, String, String), S3Error> {
+        if let Some(parent) = dest.parent() {
+            ensure_dir_exists(parent)?;
+        }
         let mut temp = transfer_temp_file(dest)?;
 
         let expected_etag = match &self.backend {
@@ -943,9 +1180,7 @@ impl S3Client {
 
         // Requisito 3.6 e 3.7: validar integridade via MD5 checksum contra ETag
         let actual_md5 = compute_md5(temp.path())?;
-        let is_valid = validate_checksum(temp.path(), &expected_etag)?;
-
-        if !is_valid {
+        if !expected_etag.contains('-') && !actual_md5.eq_ignore_ascii_case(&expected_etag) {
             return Err(S3Error::ChecksumMismatch {
                 file: key.to_string(),
                 expected: expected_etag,
@@ -959,7 +1194,7 @@ impl S3Client {
             .map_err(|e| S3Error::Io(e.to_string()))?
             .len();
         self.apply_bandwidth_throttle(downloaded_len).await;
-        Ok((temp, expected_etag))
+        Ok((temp, expected_etag, actual_md5))
     }
 
     /// Gera uma URL pré-assinada (Presigned URL) temporária para compartilhamento/download direto do objeto S3
@@ -1098,6 +1333,230 @@ impl S3Client {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn incomplete_or_looping_pages_cannot_finish_reconciliation() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(next_page(None, None, &mut seen).is_err());
+        assert!(next_page(Some(true), None, &mut seen).is_err());
+        assert!(next_page(Some(true), Some(""), &mut seen).is_err());
+        for token in ["a", "b"] {
+            assert_eq!(
+                next_page(Some(true), Some(token), &mut seen)
+                    .unwrap()
+                    .as_deref(),
+                Some(token)
+            );
+        }
+        assert!(next_page(Some(true), Some("a"), &mut seen).is_err());
+        assert!(next_page(Some(false), None, &mut seen).unwrap().is_none());
+    }
+
+    fn checkpoint(db: &Database, path: &Path) -> MultipartState {
+        fs::write(path, b"original").unwrap();
+        let md5 = compute_md5(path).unwrap();
+        let state = MultipartState {
+            s3_key: "file".into(),
+            upload_id: "previous".into(),
+            local_path: path.to_string_lossy().into_owned(),
+            created_at: Utc::now(),
+            source: Some(MultipartSource {
+                size: 8,
+                modified: fs::metadata(path).unwrap().modified().unwrap(),
+                md5: md5.clone(),
+            }),
+            completed_parts: vec![CompletedPart {
+                part_number: 1,
+                byte_offset: 0,
+                size: 8,
+                etag: "remote-part".into(),
+                local_md5: md5,
+            }],
+        };
+        db.save_multipart_state(&state).unwrap();
+        db.get_multipart_state("file").unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn conditional_put_rejects_replacement_deletion_and_duplicate_creation() {
+        let (client, mock) = S3Client::new_mock("bucket", None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"first").unwrap();
+        let create = UploadGuard::Sync(None);
+        assert_eq!(create.if_none_match().as_deref(), Some("*"));
+        let (etag, _) = client.put_file("file", &path, create).await.unwrap();
+        let update = UploadGuard::Sync(Some(&etag));
+        assert_eq!(update.if_match(), Some(format!("\"{etag}\"")));
+        fs::write(&path, b"second").unwrap();
+        client.put_file("file", &path, update).await.unwrap();
+        fs::write(&path, b"stale").unwrap();
+        for condition in [create, update] {
+            assert!(matches!(
+                client.put_file("file", &path, condition).await,
+                Err(S3Error::PreconditionFailed)
+            ));
+        }
+        assert_eq!(mock.lock().unwrap().objects["file"].bytes, b"second");
+        client.delete_object("file").await.unwrap();
+        assert!(matches!(
+            client.put_file("file", &path, update).await,
+            Err(S3Error::PreconditionFailed)
+        ));
+        assert!(mock.lock().unwrap().objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_edit_before_multipart_completion_preserves_remote_and_aborts() {
+        let db = Database::new_in_memory().unwrap();
+        let (client, mock) = S3Client::new_mock("bucket", Some(db.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"original").unwrap();
+        let etag = client.upload_file("file", &path).await.unwrap();
+        fs::write(&path, b"local").unwrap();
+        let result = client
+            .upload_parts(
+                "file",
+                &path,
+                None,
+                |_, _| {
+                    mock.lock().unwrap().objects.insert(
+                        "file".into(),
+                        MockObject {
+                            bytes: b"remote".to_vec(),
+                            etag: compute_md5_bytes(b"remote"),
+                            last_modified: Utc::now(),
+                        },
+                    );
+                },
+                UploadGuard::Sync(Some(&etag)),
+            )
+            .await;
+        assert!(matches!(result, Err(S3Error::PreconditionFailed)));
+        let guard = mock.lock().unwrap();
+        assert_eq!(guard.objects["file"].bytes, b"remote");
+        assert_eq!(guard.aborted_uploads.len(), 1);
+        assert!(guard.multipart_uploads.is_empty());
+        assert!(db.get_multipart_state("file").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn multipart_reuses_verified_parts_and_clears_checkpoint() {
+        let db = Database::new_in_memory().unwrap();
+        let (client, mock) = S3Client::new_mock("bucket", Some(db.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let state = checkpoint(&db, &path);
+        client
+            .upload_multipart("file", &path, Some(state))
+            .await
+            .unwrap();
+        let remote = mock.lock().unwrap();
+        assert_eq!(remote.multipart_uploads[0].1[0].etag, "remote-part");
+        assert!(remote.aborted_uploads.is_empty());
+        assert!(db.get_multipart_state("file").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn multipart_resumes_first_part_and_sends_remaining_bytes() {
+        let db = Database::new_in_memory().unwrap();
+        let (client, mock) = S3Client::new_mock("bucket", Some(db.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let mut state = checkpoint(&db, &path);
+        let mut bytes = vec![1; DEFAULT_PART_SIZE as usize];
+        state.completed_parts[0].size = DEFAULT_PART_SIZE;
+        state.completed_parts[0].local_md5 = compute_md5_bytes(&bytes);
+        bytes.push(2);
+        fs::write(&path, &bytes).unwrap();
+        state.source = Some(MultipartSource {
+            size: bytes.len() as u64,
+            modified: fs::metadata(&path).unwrap().modified().unwrap(),
+            md5: compute_md5_bytes(&bytes),
+        });
+        db.save_multipart_state(&state).unwrap();
+        let resume = db.get_multipart_state("file").unwrap();
+        client
+            .upload_multipart("file", &path, resume)
+            .await
+            .unwrap();
+        let remote = mock.lock().unwrap();
+        let parts = &remote.multipart_uploads[0].1;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].etag, "remote-part");
+        assert_eq!(parts[1].etag, compute_md5_bytes(&[2]));
+        assert_eq!(remote.objects["file"].bytes, bytes);
+    }
+
+    #[tokio::test]
+    async fn multipart_restarts_on_same_size_edit_even_with_original_timestamp() {
+        let db = Database::new_in_memory().unwrap();
+        let (client, mock) = S3Client::new_mock("bucket", Some(db.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let state = checkpoint(&db, &path);
+        fs::write(&path, b"modified").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(state.source.as_ref().unwrap().modified)
+            .unwrap();
+        client
+            .upload_multipart("file", &path, Some(state))
+            .await
+            .unwrap();
+        let remote = mock.lock().unwrap();
+        assert_eq!(remote.aborted_uploads, ["previous"]);
+        assert_eq!(remote.objects["file"].bytes, b"modified");
+        assert_ne!(remote.multipart_uploads[0].1[0].etag, "remote-part");
+    }
+
+    #[tokio::test]
+    async fn multipart_does_not_publish_when_source_changes_during_transfer() {
+        let db = Database::new_in_memory().unwrap();
+        let (client, mock) = S3Client::new_mock("bucket", Some(db.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"original").unwrap();
+        let result = client
+            .upload_multipart_with_progress("file", &path, None, |_, _| {
+                fs::write(&path, b"changed").unwrap();
+            })
+            .await;
+        assert!(matches!(result, Err(S3Error::MultipartInvalid(_))));
+        assert!(mock.lock().unwrap().objects.is_empty());
+        assert!(db.get_multipart_state("file").unwrap().is_none());
+    }
+
+    #[test]
+    fn multipart_rejects_expired_malformed_and_legacy_checkpoints() {
+        let db = Database::new_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let mut state = checkpoint(&db, &path);
+        let source = state.source.clone().unwrap();
+        let parts = S3Client::compute_parts(8, DEFAULT_PART_SIZE);
+        let now = state.created_at;
+        assert!(!can_resume(
+            &state,
+            "file",
+            &path,
+            &source,
+            &parts,
+            now + Duration::hours(24)
+        ));
+        state.completed_parts[0].byte_offset = 1;
+        assert!(!can_resume(&state, "file", &path, &source, &parts, now));
+        db.connection()
+            .lock()
+            .unwrap()
+            .execute("UPDATE multipart_state SET parts_json = '[]'", [])
+            .unwrap();
+        let legacy = db.get_multipart_state("file").unwrap().unwrap();
+        assert!(!can_resume(&legacy, "file", &path, &source, &parts, now));
+    }
 
     // Feature: amazon-s3-drive, Property 4: Checksum validation correctness
     proptest! {

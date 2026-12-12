@@ -2,6 +2,7 @@ import { render, screen, fireEvent, act } from "@testing-library/react";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { NotificationHandler } from "../components/NotificationHandler";
 import { useSyncStore } from "../store";
+import { t } from "../i18n";
 
 const invokeMock = vi.fn().mockResolvedValue(null);
 vi.mock("@tauri-apps/api/core", () => ({
@@ -9,6 +10,18 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 describe("NotificationHandler", () => {
+  it("keeps deletion review visible until all pending items are resolved", () => {
+    const review = vi.fn();
+    const { rerender } = render(<NotificationHandler pendingDeletions={31} onReviewDeletions={review} />);
+    expect(screen.getByTestId("notification-deletions")).toHaveTextContent(`31 ${t("deletion(s) awaiting review")}`);
+    fireEvent.click(screen.getByRole("button", { name: t("Review deletions") }));
+    expect(review).toHaveBeenCalledOnce();
+    rerender(<NotificationHandler pendingDeletions={1} onReviewDeletions={review} />);
+    expect(screen.getByTestId("notification-deletions")).toHaveTextContent(`1 ${t("deletion(s) awaiting review")}`);
+    rerender(<NotificationHandler pendingDeletions={0} onReviewDeletions={review} />);
+    expect(screen.queryByTestId("notification-deletions")).not.toBeInTheDocument();
+  });
+
   beforeEach(() => {
     useSyncStore.getState().resetStore();
     invokeMock.mockClear();
@@ -112,6 +125,17 @@ describe("Conflict recovery", () => {
     useSyncStore.getState().resetStore();
     invokeMock.mockReset().mockResolvedValue(null);
     useSyncStore.getState().addConflict({ file_name: "sample.txt", local_path: "/test/sample.txt", conflict_copy_path: "/test/sample-conflict.txt", local_modified: "2026-01-01", remote_modified: "2026-01-02", local_size_bytes: 10, remote_size_bytes: 20 });
+  });
+
+  it("confirms keeping both copies with the sync engine", async () => {
+    render(<NotificationHandler />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Manter ambas" })); });
+    expect(invokeMock).toHaveBeenCalledWith("resolve_conflict", {
+      strategy: "both",
+      localPath: "/test/sample.txt",
+      conflictPath: "/test/sample-conflict.txt",
+    });
+    expect(useSyncStore.getState().conflicts).toHaveLength(0);
   });
 
   it("keeps the conflict and allows retry after failure", async () => {

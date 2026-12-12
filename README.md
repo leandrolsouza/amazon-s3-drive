@@ -8,8 +8,26 @@ Amazon S3 Drive is a desktop app that keeps a local folder and an Amazon S3 buck
 - Limit sync to an S3 prefix or exclude local files using glob patterns.
 - Manage multiple bucket and folder pairs and start or pause them independently.
 - Queue changes while offline, resolve file conflicts, and review pending deletions.
+- Track the primary bucket's queue, retry failed transfers, and review large batches of changes.
+- Preview local text files and images up to 2 MiB from the file menu.
 - Monitor sync status, activity logs, and estimated S3 storage costs.
 - Publish static sites from local files to S3.
+
+## Screenshots
+
+The screenshots show the Brazilian Portuguese interface with sample data.
+
+### Overview
+
+![Primary bucket sync progress, tracked volume and recent activity](docs/screenshots/overview.png)
+
+### Files
+
+![Folders, files, sync status and upload controls](docs/screenshots/explorer.png)
+
+### Transfers
+
+![Transfer queue showing active and pending files](docs/screenshots/transfers.png)
 
 ## Install
 

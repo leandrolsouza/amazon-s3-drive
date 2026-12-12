@@ -81,6 +81,31 @@ const configured = {
 };
 
 describe("Explicit configuration saving", () => {
+  it("preserves the destination for a replacement key from the same account", async () => {
+    const previous = { ...configured, use_iam_role: false };
+    vi.mocked(invoke).mockImplementation(async (command) => command === "save_credentials"
+      ? { account_changed: false, config: previous } : []);
+    render(<ConfigurationPage initialConfig={previous} />);
+    fireEvent.change(screen.getByLabelText("Access Key ID"), { target: { value: "A".repeat(20) } });
+    fireEvent.change(screen.getByLabelText("Secret Access Key"), { target: { value: "s".repeat(40) } });
+    fireEvent.click(screen.getByRole("button", { name: "Salvar alterações" }));
+    await screen.findByText(/Credenciais atualizadas/);
+    expect(screen.getByLabelText("Nome do Bucket S3")).toHaveValue("test-bucket");
+    expect(invoke).toHaveBeenCalledWith("save_config", { config: previous });
+  });
+
+  it("does not save the destination when account verification fails", async () => {
+    vi.mocked(invoke).mockRejectedValue(new Error("Account verification failed"));
+    render(<ConfigurationPage initialConfig={{ ...configured, use_iam_role: false }} />);
+    fireEvent.change(screen.getByLabelText("Access Key ID"), { target: { value: "A".repeat(20) } });
+    fireEvent.change(screen.getByLabelText("Secret Access Key"), { target: { value: "s".repeat(40) } });
+    fireEvent.click(screen.getByRole("button", { name: "Salvar alterações" }));
+    await screen.findByText(/Account verification failed/);
+    expect(invoke).not.toHaveBeenCalledWith("save_config", expect.anything());
+    expect(screen.getByLabelText("Nome do Bucket S3")).toHaveValue("test-bucket");
+  });
+
+
   beforeEach(() => {
     useSyncStore.getState().resetStore();
     useSyncStore.getState().setConfig(configured);

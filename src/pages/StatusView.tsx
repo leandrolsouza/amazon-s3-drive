@@ -15,10 +15,11 @@ import {
   DeletionReview,
   FileStatus,
   ObjectDetailedMetadata,
-  QueueStats,
   S3ObjectVersion,
   SyncState,
 } from "../types";
+import { FileMenu, FilePreview, type MenuTarget } from "../components/FileActions";
+import { FileGlyph } from "../components/FileGlyph";
 import { locale, t } from "../i18n";
 
 function renderStateMeta(state: SyncState): {
@@ -157,13 +158,16 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
   const badge = syncPresentation(useSyncStore());
   const syncAction = useSyncStore((s) => s.syncAction);
   const syncRunning = useSyncStore((s) => s.syncRunning);
+  const [menu, setMenu] = useState<MenuTarget | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
+  useEffect(() => { if (!active) { setMenu(null); setPreview(null); } }, [active]);
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState(false);
   const queueStats = useSyncStore((s) => s.queueStats);
   const setFileStatuses = useSyncStore((s) => s.setFileStatuses);
-  const setQueueStats = useSyncStore((s) => s.setQueueStats);
+  const health = useSyncStore((s) => s.health);
 
   const [searchQuery, setSearchQuery] = useState("");
   const searchInput = useRef<HTMLInputElement>(null);
@@ -217,15 +221,8 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
       })
       .catch(() => {});
 
-    invoke<QueueStats>("get_queue_stats")
-      .then((stats) => {
-        if (!disposed && stats && typeof stats.pending_count === "number") {
-          setQueueStats(stats);
-        }
-      })
-      .catch(() => {});
     return () => { disposed = true; };
-  }, [active, setFileStatuses, setQueueStats, syncRunning]);
+  }, [active, setFileStatuses, syncRunning]);
 
   useEffect(() => {
     if (!active || !configured) return;
@@ -710,7 +707,16 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
   };
 
   return (
-    <div className="pane-container">
+    <div className={config?.s3_prefix ? "pane-container" : "pane-container no-prefix"}>
+      {menu && <FileMenu target={menu} close={() => setMenu(null)}
+        preview={() => setPreview(menu.file.path)}
+        open={() => void handleOpenFile(menu.file.path)}
+        reveal={() => void handleRevealFile(menu.file.path)}
+        copy={() => void handleCopyPresignedUrl(menu.file.path)}
+        inspect={() => setSelectedFileKey(menu.file.path)}
+        retry={() => void handleRetryFile(menu.file.path)}
+        remove={() => { setDeleteError(false); setPendingDelete([menu.file.path]); }} />}
+      {preview && <FilePreview path={preview} close={() => setPreview(null)} />}
       {uploadPaths && createPortal(
         <UploadDialog
           currentFolder={currentFolder}
@@ -770,7 +776,7 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
             <input
               ref={searchInput}
               type="text"
-              placeholder={t("Filter S3 keys...")}
+              placeholder={t("Search files and folders…")}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               aria-label={t("Filter files")}
@@ -831,11 +837,11 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
 
           <div className="toolbar-divider" />
 
-          {counts.errors > 0 && (
+          {(counts.errors > 0 || health?.has_failed_operations) && (
             <button
               type="button"
               className="btn-compact toolbar-icon row-act-retry"
-              aria-label={t("Retry {0} failed file(s)", counts.errors)}
+              aria-label={counts.errors ? t("Retry {0} failed file(s)", counts.errors) : t("Requeue all failed files")}
               onClick={handleRetryAllErrors}
               title={t("Requeue all failed files")}
             >
@@ -958,6 +964,7 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
           bucket={config.bucket_name}
           prefix={config.s3_prefix}
           lastSync={lastSync}
+          lastCheck={health?.last_success}
           activeCount={counts.syncing + counts.pending}
           attentionCount={attentionKeys.size}
           filter={stateFilter}
@@ -975,6 +982,11 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
         </div>
       )}
 
+      {syncRunning && health?.verification === "Failed" && (
+        <div role="alert" className="banner banner-error">
+          {t("The last sync check failed. Select Sync now to try again.")}
+        </div>
+      )}
       {queueStats.is_full && (
         <div role="alert" className="banner banner-error">
           {t("The queue has reached its limit of 10,000 operations. New operations were blocked.")}
@@ -1068,7 +1080,7 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
                 title={t("Sort by status")}
                 aria-label={t("Sort by status")}
               >
-                ST {sortField === "state" ? (sortAsc ? "▲" : "▼") : ""}
+                <Icon name="transfer"/> {sortField === "state" ? (sortAsc ? "▲" : "▼") : ""}
               </button>
               <span
                 className="col-key sortable-col"
@@ -1084,7 +1096,7 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
                   aria-label={pageCount > 1 ? t("Select all files in the result") : t("Select all visible files")}
                   title={pageCount > 1 ? t("Select all files in the result") : undefined}
                 />
-                {t("S3 OBJECT KEY")}{" "}
+                {t("Name")}{" "}
                 {sortField === "path" ? (sortAsc ? "▲" : "▼") : ""}
               </span>
               <span
@@ -1097,9 +1109,9 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
               <span
                 className="col-time sortable-col"
                 onClick={() => handleSort("time")}
-                title={t("Sort by modification date")}
+                title={t("Sort by status update time")}
               >
-                {t("MODIFIED (UTC)")}{" "}
+                {t("Updated (UTC)")}{" "}
                 {sortField === "time" ? (sortAsc ? "▲" : "▼") : ""}
               </span>
               <span className="col-actions">{t("ACTIONS")}</span>
@@ -1112,8 +1124,9 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
                     className="table-row folder-row"
                     onClick={() => setCurrentFolder(folder.prefix)}
                   >
-                    <span className="col-st state-icon-cell">
-                      <svg
+                    <span aria-hidden="true" />
+                    <span className="col-key mono">
+                      <svg className="folder-glyph"
                         width="13"
                         height="13"
                         viewBox="0 0 24 24"
@@ -1123,8 +1136,6 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
                       >
                         <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
                       </svg>
-                    </span>
-                    <span className="col-key mono">
                       <span className="folder-name">{folder.name}/</span>
                       <span className="folder-count"> ({folder.count} {folder.count === 1 ? "item" : t("items")})</span>
                     </span>
@@ -1163,6 +1174,7 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
                         isSelected ? "row-selected" : ""
                       }`}
                       data-testid={`file-item-${file.path}`}
+                      onContextMenu={e => { e.preventDefault(); setMenu({ file, x: e.clientX, y: e.clientY }); }}
                       onClick={() =>
                         setSelectedFileKey(isSelected ? null : file.path)
                       }
@@ -1195,6 +1207,7 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
                           onClick={(e) => e.stopPropagation()}
                           aria-label={t("Select {0}", file.path)}
                         />
+                        <FileGlyph path={file.path} />
                         {viewMode === "flat" && dir && (
                           <span
                             className="key-prefix key-prefix-clickable"
@@ -1219,7 +1232,7 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
 
                       <span className="col-time">
                         {file.last_modified
-                          ? file.last_modified.replace("T", " ").slice(0, 19)
+                          ? file.last_modified.replace("T", " ").slice(0, 16)
                           : "—"}
                       </span>
 
@@ -1273,6 +1286,11 @@ export const StatusView: React.FC<{ active?: boolean; onOpenSettings?: () => voi
                         >
                           <Icon name="info" /><span className="sr-only">{t("Inspect {0}", base)}</span>
                         </button>
+                        <button type="button" className="row-act-btn more-button" aria-label={t("Actions for {0}", base)}
+                          aria-haspopup="dialog" onClick={e => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setMenu({ file, x: rect.left, y: rect.bottom });
+                          }}><Icon name="more"/></button>
                       </span>
                     </li>
                   );

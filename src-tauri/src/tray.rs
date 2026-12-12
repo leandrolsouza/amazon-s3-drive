@@ -1,6 +1,6 @@
 use crate::language::tr;
 use crate::models::GlobalSyncState;
-use crate::status_monitor::StatusMonitor;
+use crate::sync_engine::SyncEngine;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -21,8 +21,14 @@ pub const MENU_QUIT_ID: &str = "quit";
 pub fn tray_tooltip_for_state(state: &GlobalSyncState) -> &'static str {
     match state {
         GlobalSyncState::UpToDate => tr("Amazon S3 Drive — Up to date", "Amazon S3 Drive — Em dia"),
-        GlobalSyncState::Syncing => tr("Amazon S3 Drive — Syncing...", "Amazon S3 Drive — Sincronizando..."),
-        GlobalSyncState::Error => tr("Amazon S3 Drive — Sync error", "Amazon S3 Drive — Erro de sincronização"),
+        GlobalSyncState::Syncing => tr(
+            "Amazon S3 Drive — Syncing...",
+            "Amazon S3 Drive — Sincronizando...",
+        ),
+        GlobalSyncState::Error => tr(
+            "Amazon S3 Drive — Sync error",
+            "Amazon S3 Drive — Erro de sincronização",
+        ),
         GlobalSyncState::Offline => "Amazon S3 Drive — Offline",
     }
 }
@@ -58,12 +64,21 @@ fn tray_icon(logo: &Image<'_>, color: [u8; 4]) -> Image<'static> {
     Image::new_owned(rgba, logo.width(), logo.height())
 }
 
-pub fn setup_system_tray(
-    app: &AppHandle,
-    status_monitor: Arc<StatusMonitor>,
-) -> Result<(), tauri::Error> {
-    let open_item = MenuItem::with_id(app, MENU_OPEN_DRIVE_ID, tr("Open S3 Drive", "Abrir S3 Drive"), true, None::<&str>)?;
-    let settings_item = MenuItem::with_id(app, MENU_SETTINGS_ID, tr("Settings", "Configurações"), true, None::<&str>)?;
+pub fn setup_system_tray(app: &AppHandle, engine: Arc<SyncEngine>) -> Result<(), tauri::Error> {
+    let open_item = MenuItem::with_id(
+        app,
+        MENU_OPEN_DRIVE_ID,
+        tr("Open S3 Drive", "Abrir S3 Drive"),
+        true,
+        None::<&str>,
+    )?;
+    let settings_item = MenuItem::with_id(
+        app,
+        MENU_SETTINGS_ID,
+        tr("Settings", "Configurações"),
+        true,
+        None::<&str>,
+    )?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT_ID, tr("Quit", "Sair"), true, None::<&str>)?;
 
@@ -79,8 +94,8 @@ pub fn setup_system_tray(
     ];
 
     let tray = TrayIconBuilder::with_id(MAIN_TRAY_ID)
-        .icon(up_to_date_icon.clone())
-        .tooltip(tray_tooltip_for_state(&GlobalSyncState::UpToDate))
+        .icon(offline_icon.clone())
+        .tooltip(tr("Amazon S3 Drive — Stopped", "Amazon S3 Drive — Parado"))
         .menu(&menu)
         .on_menu_event(|app_handle, event| match event.id().as_ref() {
             MENU_OPEN_DRIVE_ID => {
@@ -102,11 +117,28 @@ pub fn setup_system_tray(
 
     let refresh_tray = {
         let tray = tray.clone();
-        let monitor = Arc::clone(&status_monitor);
         let animating = Arc::clone(&animating);
         move || {
-            let state = monitor.global_state();
-            let _ = tray.set_tooltip(Some(tray_tooltip_for_state(&state)));
+            let health = engine.health();
+            if !health.running {
+                animating.store(false, Ordering::SeqCst);
+                let _ = tray.set_tooltip(Some(tr(
+                    "Amazon S3 Drive — Stopped",
+                    "Amazon S3 Drive — Parado",
+                )));
+                let _ = tray.set_icon(Some(offline_icon.clone()));
+                return;
+            }
+            let state = health.state;
+            let tooltip = if health.needs_review && state == GlobalSyncState::Syncing {
+                tr(
+                    "Amazon S3 Drive — Review required",
+                    "Amazon S3 Drive — Revisão necessária",
+                )
+            } else {
+                tray_tooltip_for_state(&state)
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
 
             match state {
                 GlobalSyncState::UpToDate => {
@@ -126,7 +158,7 @@ pub fn setup_system_tray(
                         let tray_anim = tray.clone();
                         let anim_flag = Arc::clone(&animating);
                         let icons = syncing_icons.clone();
-                        tokio::spawn(async move {
+                        tauri::async_runtime::spawn(async move {
                             let mut frame = 0;
                             while anim_flag.load(Ordering::SeqCst) {
                                 let _ = tray_anim.set_icon(Some(icons[frame].clone()));
@@ -148,14 +180,23 @@ pub fn setup_system_tray(
         update_tray();
     });
 
-    let r1 = refresh_tray.clone();
-    app.listen("sync:file-status-changed", move |_| r1());
-
-    let r2 = refresh_tray.clone();
-    app.listen("network:offline", move |_| r2());
-
-    let r3 = refresh_tray;
-    app.listen("network:online", move |_| r3());
+    let signal = Arc::new(tokio::sync::Notify::new());
+    for event in [
+        "sync:file-status-changed",
+        "sync:health-changed",
+        "network:offline",
+        "network:online",
+    ] {
+        let signal = Arc::clone(&signal);
+        app.listen(event, move |_| signal.notify_one());
+    }
+    tauri::async_runtime::spawn(async move {
+        loop {
+            signal.notified().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            refresh_tray();
+        }
+    });
 
     Ok(())
 }
@@ -173,7 +214,10 @@ mod tests {
         let badge_center = 24 * row_bytes + 24 * 4;
 
         assert_eq!((icon.width(), icon.height()), (32, 32));
-        assert_eq!(&icon.rgba()[..17 * row_bytes], &logo.rgba()[..17 * row_bytes]);
+        assert_eq!(
+            &icon.rgba()[..17 * row_bytes],
+            &logo.rgba()[..17 * row_bytes]
+        );
         assert_eq!(icon.rgba()[3], 0);
         assert_eq!(&icon.rgba()[badge_center..badge_center + 4], &color);
     }

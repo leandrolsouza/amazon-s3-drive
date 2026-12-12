@@ -92,14 +92,49 @@ impl ConflictResolver {
             }
         }
 
-        s3_client
-            .download_file(&s3.key, &conflict_copy_path)
+        let (temp, etag) = s3_client
+            .download_to_temp(&s3.key, &conflict_copy_path)
             .await
             .map_err(|e| ConflictError::CannotSaveConflictCopy {
                 file: file_name.clone(),
                 reason: e.to_string(),
             })?;
 
+        Self::preserve_download(file, s3, temp, &etag)
+    }
+
+    pub(crate) fn preserve_download(
+        file: &FileEntry,
+        s3: &S3ObjectInfo,
+        temp: tempfile::NamedTempFile,
+        etag: &str,
+    ) -> Result<ConflictInfo, ConflictError> {
+        let local_path = Path::new(&file.local_path);
+        let file_name = local_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&file.s3_key)
+            .to_owned();
+        if etag != s3.etag {
+            return Err(ConflictError::CannotSaveConflictCopy {
+                file: file_name,
+                reason: crate::models::S3Error::PreconditionFailed.to_string(),
+            });
+        }
+        let mut conflict_copy_path = Self::conflict_path(local_path, &s3.last_modified);
+        if conflict_copy_path.exists() {
+            conflict_copy_path = conflict_copy_path.with_file_name(format!(
+                "{}-{}",
+                conflict_copy_path.file_name().unwrap().to_string_lossy(),
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+        }
+        temp.persist_noclobber(&conflict_copy_path).map_err(|e| {
+            ConflictError::CannotSaveConflictCopy {
+                file: file_name.clone(),
+                reason: e.to_string(),
+            }
+        })?;
         let local_modified = file.local_modified_time.unwrap_or_else(Utc::now);
 
         Ok(ConflictInfo {

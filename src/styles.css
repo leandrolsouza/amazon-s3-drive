@@ -1075,6 +1075,7 @@ textarea {
 }
 
 input[type="text"],
+input[type="url"],
 input[type="password"],
 input[type="number"] {
   height: 28px;
@@ -1089,6 +1090,7 @@ input[type="number"] {
 }
 
 input[type="text"]:focus,
+input[type="url"]:focus,
 input[type="password"]:focus,
 input[type="number"]:focus {
   border-color: var(--accent);
@@ -1219,18 +1221,80 @@ input[type="number"]:focus {
   flex-direction: column;
 }
 
-.notification-card.deletion-review-panel {
-  flex-direction: column;
-  align-items: stretch;
+.deletion-review-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--warn-fg, #e9a52b);
+  background: var(--bg-elevated);
+  font-size: 12px;
   flex-shrink: 0;
-  max-height: 45vh;
-  overflow-y: auto;
 }
 
-.deletion-review-panel ul {
+.deletion-review-drawer[open] {
+  display: flex;
+  flex-direction: column;
+}
+.deletion-review-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
   margin: 0;
-  padding-left: 20px;
-  overflow-wrap: anywhere;
+  box-sizing: border-box;
+  width: min(560px, 100vw);
+  height: 100dvh;
+  max-height: 100dvh;
+  max-width: 100vw;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border-strong);
+  background: var(--bg-pane);
+  color: var(--text-main);
+  box-shadow: -16px 0 48px #0003;
+  font-size: 13px;
+}
+.deletion-review-drawer::backdrop { background: #0003; }
+.deletion-review-drawer button {
+  min-height: 34px;
+  padding: 7px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  color: var(--text-main);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.deletion-review-drawer button:hover:not(:disabled) { background: var(--bg-row-hover); }
+.deletion-review-drawer button:disabled { opacity: 0.45; cursor: not-allowed; }
+.deletion-review-drawer :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.deletion-review-drawer input[type="checkbox"] { accent-color: var(--accent); flex-shrink: 0; }
+.deletion-review-heading,
+.deletion-review-footer { padding: 20px; background: var(--bg-elevated); flex-shrink: 0; }
+.deletion-review-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--border); }
+.deletion-review-heading h2 { margin: 0 0 6px; font-size: 20px; }
+.deletion-review-heading span,
+.deletion-review-file small { color: var(--text-sec); }
+.deletion-review-intro { padding: 12px 20px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.deletion-review-intro p { margin: 0 0 12px; line-height: 1.5; }
+.deletion-review-intro label,
+.deletion-review-file { display: flex; gap: 10px; align-items: center; }
+.deletion-review-list { flex: 1; min-height: 0; overflow-y: auto; list-style: none; padding: 0; margin: 0; overscroll-behavior: contain; }
+.deletion-review-list li { padding: 16px 20px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.deletion-review-list li.has-conflict { border-left: 3px solid var(--warn-fg, #e9a52b); padding-left: 17px; }
+.deletion-review-file { align-items: flex-start; }
+.deletion-review-file span { min-width: 0; }
+.deletion-review-file small { display: block; margin-top: 4px; font-size: 11px; }
+.deletion-review-list p { margin: 8px 0; color: var(--text-sec); }
+.deletion-review-list .deletion-review-conflict { color: var(--warn-fg, #e9a52b); }
+.deletion-review-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.deletion-review-footer { border-top: 1px solid var(--border); }
+.deletion-review-footer > span { display: block; margin-bottom: 10px; }
+@media (max-height: 600px) {
+  .deletion-review-heading, .deletion-review-footer { padding: 10px 16px; }
+  .deletion-review-intro { max-height: 25vh; overflow-y: auto; padding: 10px 16px; }
 }
 
 .notification-card,
@@ -1259,6 +1323,26 @@ input[type="number"]:focus {
 .notification-warning {
   background: var(--warn-bg);
   color: var(--warn-fg);
+}
+
+.mass-review {
+  flex: none;
+  max-height: 36vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.mass-review summary {
+  cursor: pointer;
+  text-decoration: underline;
+  width: fit-content;
+}
+
+.mass-review p, .mass-review ul {
+  margin: 6px 0;
 }
 
 .conflict-actions {
@@ -1527,7 +1611,7 @@ input[type="number"]:focus {
   justify-content: flex-start;
 }
 
-.bucket-card h3,
+.bucket-card h3 { margin: 0 0 6px; }
 .bucket-activity-summary {
   display: flex;
   flex: 0 0 auto;
@@ -1585,6 +1669,9 @@ input[type="number"]:focus {
   min-width: 0;
   width: 100%;
 }
+
+.bucket-fields .check-inline { display: flex; align-items: center; gap: 8px; }
+.bucket-fields input[type="checkbox"] { width: auto; }
 
 .bucket-activity {
   margin-top: 14px;
@@ -1889,3 +1976,6 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
     background: color-mix(in srgb, var(--bg-chrome) 86%, transparent);
   }
 }
+.connection-list { list-style: none; padding: 0; margin: 12px 0; }
+.connection-list li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; flex-wrap: wrap; }
+.connection-list li > div { display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }

@@ -1,6 +1,9 @@
 use amazon_s3_drive_lib::{
     db::Database,
-    models::{AppConfig, FileEntry, LocalFsEvent, SyncOperation, SyncOperationType, SyncState, TrashRestore, TrashSource},
+    models::{
+        AppConfig, FileEntry, LocalFsEvent, SyncOperation, SyncOperationType, SyncState,
+        TrashRestore, TrashSource,
+    },
     network_detector::NetworkDetector,
     queue_manager::QueueManager,
     s3_client::{compute_md5_bytes, MockObject, MockS3Backend, S3Client},
@@ -13,6 +16,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tempfile::{tempdir, TempDir};
+
+mod recovery;
 
 struct Fixture {
     dir: TempDir,
@@ -92,6 +97,193 @@ impl Fixture {
             })
             .unwrap();
     }
+
+    fn synced_group(&self) -> Vec<std::path::PathBuf> {
+        self.synced();
+        let entry = self
+            .db
+            .get_file_entry_by_key("documents/test.txt")
+            .unwrap()
+            .unwrap();
+        (0..6)
+            .map(|i| {
+                let path = self.local().with_file_name(format!("file-{i}.txt"));
+                let key = format!("documents/file-{i}.txt");
+                fs::write(&path, b"original").unwrap();
+                self.remote.lock().unwrap().objects.insert(
+                    key.clone(),
+                    MockObject {
+                        bytes: b"original".to_vec(),
+                        etag: compute_md5_bytes(b"original"),
+                        last_modified: Utc::now(),
+                    },
+                );
+                self.db
+                    .upsert_file_entry(&FileEntry {
+                        s3_key: key,
+                        local_path: path.to_string_lossy().into_owned(),
+                        ..entry.clone()
+                    })
+                    .unwrap();
+                path
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn watcher_holds_upload_only_deletion_burst_until_review() {
+    let mut f = Fixture::new();
+    f.config.sync_direction = "UploadOnly".into();
+    f.config.sync_interval_secs = 60;
+    let paths = f.synced_group();
+    f.db.set_config_fingerprint(&amazon_s3_drive_lib::sync_engine::config_fingerprint(
+        &f.config,
+    ))
+    .unwrap();
+    let engine = f.engine();
+    engine.start().await.unwrap();
+    for path in &paths {
+        fs::remove_file(path).unwrap();
+    }
+    let review = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        loop {
+            if let Some(review) = engine.mass_review().unwrap() {
+                break review;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(review.deletions, 6);
+    assert_eq!(f.remote.lock().unwrap().objects.len(), 7);
+    engine.stop().await.unwrap();
+    let restarted = f.engine();
+    restarted.start().await.unwrap();
+    assert_eq!(
+        restarted.mass_review().unwrap().unwrap().revision,
+        review.revision
+    );
+    assert_eq!(f.remote.lock().unwrap().objects.len(), 7);
+    restarted
+        .approve_mass_review(&review.revision)
+        .await
+        .unwrap();
+    assert!(!f
+        .remote
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key("documents/file-0.txt"));
+    restarted.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn bulk_edits_pause_before_upload_survive_restart_and_reject_changed_content() {
+    let f = Fixture::new();
+    let paths = f.synced_group();
+    let engine = f.engine();
+    for path in &paths {
+        fs::write(path, b"edit").unwrap();
+        engine
+            .process_local_event(LocalFsEvent::Modified(path.clone()))
+            .await
+            .unwrap();
+    }
+    engine.process_queue().await.unwrap();
+    let review = engine.mass_review().unwrap().unwrap();
+    assert_eq!(review.affected, 6);
+    assert_eq!(review.tracked, 7);
+    assert!(engine.health().needs_review);
+    assert_eq!(engine.queue_manager().count_pending().unwrap(), 6);
+    drop(engine);
+    let engine = f.engine();
+    assert_eq!(
+        engine.mass_review().unwrap().unwrap().revision,
+        review.revision
+    );
+    fs::write(&paths[0], b"next").unwrap();
+    assert!(engine.approve_mass_review(&review.revision).await.is_err());
+    let updated = engine.mass_review().unwrap().unwrap();
+    assert_ne!(updated.revision, review.revision);
+    assert!(f
+        .remote
+        .lock()
+        .unwrap()
+        .objects
+        .values()
+        .all(|obj| obj.bytes == b"original"));
+    engine.approve_mass_review(&updated.revision).await.unwrap();
+    assert!(engine.mass_review().unwrap().is_none());
+    assert_eq!(
+        f.remote.lock().unwrap().objects["documents/file-0.txt"].bytes,
+        b"next"
+    );
+    assert!(engine.approve_mass_review(&updated.revision).await.is_err());
+}
+
+#[tokio::test]
+async fn bulk_remote_deletions_pause_before_download_only_moves_files_to_trash() {
+    let mut f = Fixture::new();
+    f.config.sync_direction = "DownloadOnly".into();
+    let paths = f.synced_group();
+    f.remote.lock().unwrap().objects.clear();
+    let engine = f.engine();
+    engine.poll_remote_changes().await.unwrap();
+    let review = engine.mass_review().unwrap().unwrap();
+    assert_eq!(review.deletions, 7);
+    assert!(paths.iter().all(|path| path.exists()));
+    f.remote_write(b"original");
+    assert!(engine.approve_mass_review(&review.revision).await.is_err());
+    let current = engine.mass_review().unwrap().unwrap();
+    assert_eq!(current.deletions, 6);
+    assert!(paths.iter().all(|path| path.exists()));
+    engine.approve_mass_review(&current.revision).await.unwrap();
+    assert!(paths.iter().all(|path| !path.exists()));
+    assert!(f.local().exists());
+}
+
+#[tokio::test]
+async fn bulk_local_deletions_keep_individual_bidirectional_reviews() {
+    let f = Fixture::new();
+    let paths = f.synced_group();
+    let engine = f.engine();
+    for path in &paths {
+        fs::remove_file(path).unwrap();
+    }
+    engine.poll_remote_changes().await.unwrap();
+    let review = engine.mass_review().unwrap().unwrap();
+    assert_eq!(review.deletions, 6);
+    assert!(engine.deletion_reviews().unwrap().is_empty());
+    engine.approve_mass_review(&review.revision).await.unwrap();
+    assert_eq!(engine.deletion_reviews().unwrap().len(), 6);
+    engine.poll_remote_changes().await.unwrap();
+    assert!(engine.mass_review().unwrap().is_none());
+    assert_eq!(f.remote.lock().unwrap().objects.len(), 7);
+}
+
+#[tokio::test]
+async fn new_files_and_duplicate_events_do_not_trigger_bulk_protection() {
+    let f = Fixture::new();
+    f.synced();
+    let engine = f.engine();
+    fs::write(f.local(), b"changed").unwrap();
+    for i in 0..21 {
+        let path = f.local().with_file_name(format!("new-{i}.txt"));
+        fs::write(&path, b"new").unwrap();
+        engine
+            .process_local_event(LocalFsEvent::Created(path))
+            .await
+            .unwrap();
+        engine
+            .process_local_event(LocalFsEvent::Modified(f.local()))
+            .await
+            .unwrap();
+    }
+    engine.process_queue().await.unwrap();
+    assert!(engine.mass_review().unwrap().is_none());
+    assert_eq!(f.remote.lock().unwrap().objects.len(), 22);
 }
 
 #[tokio::test]
@@ -225,25 +417,52 @@ async fn confirmed_deletion_preserves_remote_copy_and_does_not_redownload_trash(
 
     fs::write(f.local(), b"new local file").unwrap();
     assert!(matches!(
-        engine.restore_trash(entry.source, &entry.locator, None).await.unwrap(),
-        TrashRestore::Blocked { local: true, remote: false }
+        engine
+            .restore_trash(entry.source, &entry.locator, None)
+            .await
+            .unwrap(),
+        TrashRestore::Blocked {
+            local: true,
+            remote: false
+        }
     ));
     assert_eq!(fs::read(f.local()).unwrap(), b"new local file");
     fs::remove_file(f.local()).unwrap();
     f.remote_write(b"new S3 object");
     assert!(matches!(
-        engine.restore_trash(entry.source, &entry.locator, None).await.unwrap(),
-        TrashRestore::Blocked { local: false, remote: true }
+        engine
+            .restore_trash(entry.source, &entry.locator, None)
+            .await
+            .unwrap(),
+        TrashRestore::Blocked {
+            local: false,
+            remote: true
+        }
     ));
-    assert_eq!(f.remote.lock().unwrap().objects["documents/test.txt"].bytes, b"new S3 object");
-    f.remote.lock().unwrap().objects.remove("documents/test.txt");
+    assert_eq!(
+        f.remote.lock().unwrap().objects["documents/test.txt"].bytes,
+        b"new S3 object"
+    );
+    f.remote
+        .lock()
+        .unwrap()
+        .objects
+        .remove("documents/test.txt");
 
     assert!(matches!(
-        engine.restore_trash(entry.source, &entry.locator, None).await.unwrap(),
-        TrashRestore::Restored { backup_retained: false }
+        engine
+            .restore_trash(entry.source, &entry.locator, None)
+            .await
+            .unwrap(),
+        TrashRestore::Restored {
+            backup_retained: false
+        }
     ));
     assert_eq!(fs::read(f.local()).unwrap(), b"original");
-    assert_eq!(f.remote.lock().unwrap().objects["documents/test.txt"].bytes, b"original");
+    assert_eq!(
+        f.remote.lock().unwrap().objects["documents/test.txt"].bytes,
+        b"original"
+    );
     assert!(engine.list_trash().await.entries.is_empty());
 }
 
@@ -289,7 +508,10 @@ async fn watcher_reports_local_deletion_conflicting_with_remote_edit_before_next
     assert!(review.other_side_changed);
     assert_eq!(engine.queue_manager().count_pending().unwrap(), 0);
     assert!(!f.local().exists());
-    assert_eq!(f.remote.lock().unwrap().objects["documents/test.txt"].bytes, b"edited in S3");
+    assert_eq!(
+        f.remote.lock().unwrap().objects["documents/test.txt"].bytes,
+        b"edited in S3"
+    );
     engine.stop().await.unwrap();
 }
 
@@ -328,7 +550,11 @@ async fn confirmed_remote_deletion_moves_local_version_to_recovery_folder() {
     let entry = &listing.entries[0];
     assert_eq!(entry.source, TrashSource::Local);
     assert_eq!(entry.original_key.as_deref(), Some("documents/test.txt"));
-    let backup = f.dir.path().join("files/.s3-drive-trash").join(&entry.locator);
+    let backup = f
+        .dir
+        .path()
+        .join("files/.s3-drive-trash")
+        .join(&entry.locator);
     assert_eq!(fs::read(&backup).unwrap(), b"original");
     engine
         .process_local_event(LocalFsEvent::Renamed {
@@ -344,18 +570,29 @@ async fn confirmed_remote_deletion_moves_local_version_to_recovery_folder() {
     engine.scan_local_directory().await.unwrap();
     assert_eq!(engine.queue_manager().count_pending().unwrap(), 0);
     assert!(matches!(
-        engine.restore_trash(entry.source, &entry.locator, None).await.unwrap(),
-        TrashRestore::Restored { backup_retained: false }
+        engine
+            .restore_trash(entry.source, &entry.locator, None)
+            .await
+            .unwrap(),
+        TrashRestore::Restored {
+            backup_retained: false
+        }
     ));
     assert_eq!(fs::read(f.local()).unwrap(), b"original");
-    assert_eq!(f.remote.lock().unwrap().objects["documents/test.txt"].bytes, b"original");
+    assert_eq!(
+        f.remote.lock().unwrap().objects["documents/test.txt"].bytes,
+        b"original"
+    );
     assert!(engine.list_trash().await.entries.is_empty());
 }
 
 #[tokio::test]
 async fn restores_a_legacy_local_copy_only_to_an_explicit_scoped_path() {
     let f = Fixture::new();
-    let root = f.dir.path().join("files/.s3-drive-trash/1700000000000000000");
+    let root = f
+        .dir
+        .path()
+        .join("files/.s3-drive-trash/1700000000000000000");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("test.txt"), b"legacy").unwrap();
     let engine = f.engine();
@@ -363,14 +600,28 @@ async fn restores_a_legacy_local_copy_only_to_an_explicit_scoped_path() {
     let entry = &listing.entries[0];
     assert!(entry.original_key.is_none());
     for invalid in [None, Some("../test.txt"), Some("docs/")] {
-        assert!(engine.restore_trash(entry.source, &entry.locator, invalid).await.is_err());
+        assert!(engine
+            .restore_trash(entry.source, &entry.locator, invalid)
+            .await
+            .is_err());
     }
     assert!(matches!(
-        engine.restore_trash(entry.source, &entry.locator, Some("docs/test.txt")).await.unwrap(),
-        TrashRestore::Restored { backup_retained: false }
+        engine
+            .restore_trash(entry.source, &entry.locator, Some("docs/test.txt"))
+            .await
+            .unwrap(),
+        TrashRestore::Restored {
+            backup_retained: false
+        }
     ));
-    assert_eq!(fs::read(f.dir.path().join("files/docs/test.txt")).unwrap(), b"legacy");
-    assert_eq!(f.remote.lock().unwrap().objects["documents/docs/test.txt"].bytes, b"legacy");
+    assert_eq!(
+        fs::read(f.dir.path().join("files/docs/test.txt")).unwrap(),
+        b"legacy"
+    );
+    assert_eq!(
+        f.remote.lock().unwrap().objects["documents/docs/test.txt"].bytes,
+        b"legacy"
+    );
 }
 
 #[tokio::test]

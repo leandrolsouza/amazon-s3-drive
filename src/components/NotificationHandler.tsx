@@ -5,7 +5,11 @@ import { useSyncStore } from "../store";
 import { ConflictEvent } from "../types";
 import { t } from "../i18n";
 
-export const NotificationHandler: React.FC<{ onOpenConfig?: () => void }> = ({ onOpenConfig }) => {
+export const NotificationHandler: React.FC<{
+  onOpenConfig?: () => void;
+  pendingDeletions?: number;
+  onReviewDeletions?: () => void;
+}> = ({ onOpenConfig, pendingDeletions = 0, onReviewDeletions }) => {
   const config = useSyncStore((s) => s.config);
   const errors = useSyncStore((s) => s.errors);
   const initialCompleteCount = useSyncStore((s) => s.initialCompleteCount);
@@ -31,6 +35,13 @@ export const NotificationHandler: React.FC<{ onOpenConfig?: () => void }> = ({ o
 
   return (
     <div className="notification-container" aria-live="polite">
+      {pendingDeletions > 0 && (
+        <div role="alert" className="notification-card notification-warning" data-testid="notification-deletions">
+          <strong>{pendingDeletions} {t("deletion(s) awaiting review")}</strong>
+          <p>{t("Review pending deletions to decide whether to restore or delete the files.")}</p>
+          {onReviewDeletions && <button type="button" onClick={onReviewDeletions}>{t("Review deletions")}</button>}
+        </div>
+      )}
       {/* Alerta de credenciais expiradas / inválidas (Requisito 4.4) */}
       {credentialAlert && (
         <div
@@ -102,13 +113,11 @@ export function ConflictNotifications() {
     setResolving((prev) => ({ ...prev, [conflict.local_path]: true }));
     setResolutionErrors((prev) => ({ ...prev, [conflict.local_path]: "" }));
     try {
-      if (strategy === "local" || strategy === "remote") {
-        await invoke("resolve_conflict", {
-          strategy,
-          localPath: conflict.local_path,
-          conflictPath: conflict.conflict_copy_path,
-        });
-      }
+      await invoke("resolve_conflict", {
+        strategy,
+        localPath: conflict.local_path,
+        conflictPath: conflict.conflict_copy_path,
+      });
       removeConflict(conflict.local_path);
     } catch {
       setResolutionErrors((prev) => ({ ...prev, [conflict.local_path]: t("Could not resolve the conflict. Choose an option below to try again.") }));

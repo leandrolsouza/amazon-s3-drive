@@ -21,6 +21,8 @@ fn default_close_to_tray() -> bool {
 // === Configuração da Aplicação ===
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub connection_id: Option<String>,
     pub bucket_name: String,
     pub local_path: String,
     pub s3_prefix: Option<String>,
@@ -52,6 +54,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            connection_id: None,
             bucket_name: String::new(),
             local_path: String::new(),
             s3_prefix: None,
@@ -91,6 +94,12 @@ impl Default for NotificationSettings {
 }
 
 // === Credenciais AWS (jamais serializado para arquivo em disco; apenas para OS keyring e Tauri IPC) ===
+#[derive(Serialize)]
+pub struct CredentialsSaveResult {
+    pub account_changed: bool,
+    pub config: AppConfig,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AwsCredentials {
     pub access_key_id: String,
@@ -284,13 +293,23 @@ pub struct MultipartState {
     pub upload_id: String,
     pub local_path: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub source: Option<MultipartSource>,
     pub completed_parts: Vec<CompletedPart>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MultipartSource {
+    pub size: u64,
+    pub modified: std::time::SystemTime,
+    pub md5: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompletedPart {
     pub part_number: i32,
     pub etag: String,
+    pub local_md5: String,
     pub byte_offset: u64,
     pub size: u64,
 }
@@ -494,7 +513,10 @@ pub enum ConflictError {
 pub enum S3Error {
     #[error("Objeto S3 inexistente")]
     ObjectNotFound,
-    #[error("{}", crate::language::tr("The S3 object revision changed", "A revisão do objeto S3 mudou"))]
+    #[error(
+        "{}",
+        crate::language::tr("The S3 object revision changed", "A revisão do objeto S3 mudou")
+    )]
     PreconditionFailed,
     #[error("AWS S3 SDK error: {0}")]
     Sdk(String),

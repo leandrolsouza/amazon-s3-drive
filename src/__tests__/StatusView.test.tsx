@@ -14,6 +14,21 @@ describe("StatusView", () => {
     vi.mocked(invoke).mockReset().mockResolvedValue([]);
   });
 
+  it("previews local text as plain text from the context menu", async () => {
+    useSyncStore.getState().setFileStatuses([
+      { path: "readme.md", state: { type: "Synced" }, last_modified: null, size_bytes: 11 },
+    ]);
+    vi.mocked(invoke).mockImplementation(async command => command === "preview_local_file"
+      ? new TextEncoder().encode("<b>demo</b>").buffer : []);
+    render(<StatusView />);
+    fireEvent.contextMenu(screen.getByTestId("file-item-readme.md"));
+    fireEvent.click(screen.getByRole("button", { name: "Pré-visualização" }));
+    expect(await screen.findByText("<b>demo</b>")).toBeInTheDocument();
+    expect(invoke).toHaveBeenCalledWith("preview_local_file", { s3Key: "readme.md" });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Fechar" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
   it("paginates folders and files while keeping batch selection across the result", () => {
     useSyncStore.getState().setFileStatuses([
       ...Array.from({ length: 99 }, (_, index) => ({
@@ -212,10 +227,29 @@ describe("StatusView", () => {
     expect(screen.queryByTestId("file-item-complete.txt")).not.toBeInTheDocument();
   });
 
+  it("offers retry for failures restored from SQLite before file events arrive", async () => {
+    useSyncStore.getState().setHealth({
+      running: true, state: "Error", verification: "Verified", has_failed_operations: true,
+      last_success: "2026-01-01T12:00:00Z", needs_review: false,
+      queue: { pending_count: 0, is_full: false },
+    });
+    vi.mocked(invoke).mockImplementation(async (command) => command === "retry_all_errors" ? 1 : []);
+    render(<StatusView />);
+    fireEvent.click(screen.getByRole("button", { name: "Reenfileirar todos os arquivos com erro" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("retry_all_errors"));
+  });
+
   it("global state badge reflects priority Error > Syncing > UpToDate", () => {
     useSyncStore.getState().setConfig({ bucket_name: "test-bucket", local_path: "/test", s3_prefix: null, aws_region: "us-east-1", sync_interval_secs: 60, exclusion_patterns: [], use_iam_role: true, notifications: { sync_complete_enabled: true, conflict_enabled: true, error_enabled: true } });
     useSyncStore.getState().setSyncRunning(true);
     render(<StatusView />);
+    act(() => useSyncStore.getState().setHealth({
+      has_failed_operations: false,
+      running: true, state: "UpToDate", verification: "Verified",
+      last_success: "2026-01-01T12:00:00Z", needs_review: false,
+      queue: { pending_count: 0, is_full: false },
+    }));
+    expect(screen.getByText(/Última verificação bem-sucedida/)).toBeInTheDocument();
     const badge = screen.getByTestId("global-state-badge");
     expect(badge).toHaveTextContent(/Atualizado/i);
 

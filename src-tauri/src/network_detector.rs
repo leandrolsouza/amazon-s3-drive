@@ -63,12 +63,10 @@ impl NetworkDetector {
         tokio::spawn(async move {
             let probe_loop = async {
                 loop {
-                    let connected = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        TcpStream::connect(&endpoint),
-                    )
-                    .await
-                    .is_ok_and(|result| result.is_ok());
+                    let connected =
+                        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&endpoint))
+                            .await
+                            .is_ok_and(|result| result.is_ok());
                     {
                         let _active = detector.probe.lock().unwrap();
                         if cancel.is_cancelled() {

@@ -121,6 +121,75 @@ fn observe_tracked_edit(entry: &FileEntry, path: &Path) -> FileEntry {
 }
 
 impl SyncEngine {
+    pub(super) fn reconcile_folder_marker(
+        &self,
+        direction: SyncDirection,
+        path: &Path,
+        previous: Option<&FileEntry>,
+        remote: &S3ObjectInfo,
+    ) -> Result<(), SyncError> {
+        let exists = path
+            .try_exists()
+            .map_err(|err| SyncError::Io(err.to_string()))?;
+        if !exists {
+            if let Some(entry) = previous.filter(|entry| {
+                matches!(direction, SyncDirection::Bidirectional)
+                    && entry
+                        .last_sync_etag
+                        .as_deref()
+                        .is_some_and(|etag| !etag.is_empty())
+            }) {
+                let mut entry = entry.clone();
+                entry.local_path = path.to_string_lossy().into_owned();
+                return self.save_deletion_review(
+                    &entry,
+                    Some(remote),
+                    None,
+                    false,
+                    entry.last_sync_etag.as_deref() != Some(remote.etag.as_str()),
+                );
+            }
+        } else if !path.is_dir() {
+            return Ok(());
+        }
+
+        if !exists
+            || previous.and_then(|entry| entry.last_sync_etag.as_deref())
+                != Some(remote.etag.as_str())
+        {
+            self.materialize_folder_marker(path, remote)?;
+        }
+        if self.has_deletion_review(&remote.key)? {
+            self.clear_deletion_review(&remote.key)?;
+            self.status_monitor.remove_state(&remote.key);
+        }
+        Ok(())
+    }
+
+    pub(super) fn materialize_folder_marker(
+        &self,
+        path: &Path,
+        remote: &S3ObjectInfo,
+    ) -> Result<(), SyncError> {
+        ensure_dir_exists(path)?;
+        // O marcador e um objeto de arquivo podem ter o mesmo nome no S3.
+        let registry_path = format!(
+            "{}{}",
+            path.to_string_lossy()
+                .trim_end_matches(std::path::MAIN_SEPARATOR),
+            std::path::MAIN_SEPARATOR
+        );
+        let entry = FileEntry {
+            last_sync_etag: Some(remote.etag.clone()),
+            last_sync_time: Some(Utc::now()),
+            sync_state: SyncState::Synced,
+            ..Self::delete_review_entry(&remote.key, &registry_path)
+        };
+        self.db
+            .upsert_file_entry(&entry)
+            .map_err(|err| SyncError::Queue(err.to_string()))
+    }
+
     pub(super) async fn reconcile_file(
         &self,
         cfg: &AppConfig,
@@ -131,6 +200,9 @@ impl SyncEngine {
         remote: Option<&S3ObjectInfo>,
     ) -> Result<(), SyncError> {
         let direction = SyncDirection::from_config(cfg);
+        if self.pending_conflicts.lock().unwrap().contains_key(path.to_string_lossy().as_ref()) {
+            return Ok(());
+        }
         if previous.is_none() && direction.is_upload_only() {
             return Ok(());
         }
@@ -215,7 +287,7 @@ impl SyncEngine {
                 };
                 let resolver = ConflictResolver::new(PathBuf::from(&cfg.local_path));
                 match resolver.resolve(entry, remote, client).await {
-                    Ok(info) => self.record_conflict(key, &info),
+                    Ok(info) => self.record_conflict(key, &remote.etag, &info),
                     Err(err) => {
                         let error = err.to_string();
                         self.status_monitor

@@ -1,9 +1,22 @@
-use crate::language::tr;
 use super::*;
+use crate::language::tr;
 use crate::models::DeletionReview;
 use rusqlite::params;
 
 pub(super) const TRASH: &str = ".s3-drive-trash";
+
+fn local_review_fingerprint(key: &str, path: &Path) -> Result<Option<String>, SyncError> {
+    if !path
+        .try_exists()
+        .map_err(|err| SyncError::Io(err.to_string()))?
+    {
+        return Ok(None);
+    }
+    if key.ends_with('/') && path.is_dir() {
+        return Ok(Some("directory".into()));
+    }
+    Ok(Some(compute_md5(path)?))
+}
 
 impl SyncEngine {
     pub fn deletion_reviews(&self) -> Result<Vec<DeletionReview>, SyncError> {
@@ -27,14 +40,7 @@ impl SyncEngine {
         entry: &FileEntry,
         remote: &crate::models::S3ObjectInfo,
     ) -> Result<(), SyncError> {
-        let local_hash = if Path::new(&entry.local_path)
-            .try_exists()
-            .map_err(|e| SyncError::Io(e.to_string()))?
-        {
-            Some(compute_md5(Path::new(&entry.local_path))?)
-        } else {
-            None
-        };
+        let local_hash = local_review_fingerprint(&entry.s3_key, Path::new(&entry.local_path))?;
         self.save_deletion_review(entry, Some(remote), local_hash, true, true)
     }
 
@@ -102,12 +108,17 @@ impl SyncEngine {
         restore: bool,
     ) -> Result<(), SyncError> {
         let _guard = self.reconciliation_lock.lock().await;
+        self.require_unpaused()?;
         let key = expected.s3_key.as_str();
         let cfg = self.get_config();
         scoped_key(key, &cfg)?;
         if !expected.queued && !cfg.sync_direction.eq_ignore_ascii_case("Bidirectional") {
             return Err(SyncError::Conflict(
-                tr("The sync direction changed. Review the settings.", "A direção da sincronização mudou. Revise a configuração.").into(),
+                tr(
+                    "The sync direction changed. Review the settings.",
+                    "A direção da sincronização mudou. Revise a configuração.",
+                )
+                .into(),
             ));
         }
         fs::read_dir(&cfg.local_path).map_err(|e| SyncError::Io(e.to_string()))?;
@@ -115,39 +126,51 @@ impl SyncEngine {
             .deletion_reviews()?
             .into_iter()
             .find(|r| r.s3_key == key)
-            .ok_or_else(|| SyncError::Conflict(tr("The deletion is no longer pending.", "Exclusão não está mais pendente.").into()))?;
+            .ok_or_else(|| {
+                SyncError::Conflict(
+                    tr(
+                        "The deletion is no longer pending.",
+                        "Exclusão não está mais pendente.",
+                    )
+                    .into(),
+                )
+            })?;
         if &review != expected {
             return Err(SyncError::Conflict(
-                tr("The review changed. Check the updated details before confirming.", "A revisão mudou. Confira os dados atualizados antes de confirmar.").into(),
+                tr(
+                    "The review changed. Check the updated details before confirming.",
+                    "A revisão mudou. Confira os dados atualizados antes de confirmar.",
+                )
+                .into(),
             ));
         }
         if !path_within_sync_folder(Path::new(&review.local_path), Path::new(&cfg.local_path))
             || is_excluded(Path::new(&review.local_path), &cfg.exclusion_patterns)
         {
             return Err(SyncError::Conflict(
-                tr("The file is outside the synced folder or excluded by the settings.", "Arquivo fora da pasta sincronizada ou excluído pela configuração.").into(),
+                tr(
+                    "The file is outside the synced folder or excluded by the settings.",
+                    "Arquivo fora da pasta sincronizada ou excluído pela configuração.",
+                )
+                .into(),
             ));
         }
-        let client = self
-            .s3_client
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| SyncError::Credentials(tr("The S3 client has not been initialized.", "Cliente S3 não inicializado.").into()))?;
+        let client = self.s3_client.read().unwrap().clone().ok_or_else(|| {
+            SyncError::Credentials(
+                tr(
+                    "The S3 client has not been initialized.",
+                    "Cliente S3 não inicializado.",
+                )
+                .into(),
+            )
+        })?;
         let remote = client
             .list_objects(cfg.s3_prefix.as_deref())
             .await?
             .into_iter()
             .find(|o| o.key == key);
         let path = Path::new(&review.local_path);
-        let local_hash = if path
-            .try_exists()
-            .map_err(|e| SyncError::Io(e.to_string()))?
-        {
-            Some(compute_md5(path)?)
-        } else {
-            None
-        };
+        let local_hash = local_review_fingerprint(key, path)?;
         if remote.as_ref().map(|o| &o.etag) != review.remote_etag.as_ref()
             || local_hash != review.local_hash
         {
@@ -166,10 +189,19 @@ impl SyncEngine {
             };
             self.execute_single_operation(&op, &client, Path::new(&cfg.local_path))
                 .await?;
+            if key.ends_with('/') {
+                self.status_monitor.remove_state(key);
+            }
         } else {
             // Preservar o conteúdo antes da exclusão; falhar sem remover se a cópia falhar.
             if review.deleted_side == "local" {
-                self.trash_remote_revision(&cfg, &client, key, review.remote_etag.as_deref().unwrap_or_default()).await?;
+                self.trash_remote_revision(
+                    &cfg,
+                    &client,
+                    key,
+                    review.remote_etag.as_deref().unwrap_or_default(),
+                )
+                .await?;
             } else {
                 self.move_to_local_trash(&cfg, key, path)?;
             }
@@ -179,6 +211,7 @@ impl SyncEngine {
             self.status_monitor.remove_state(key);
         }
         self.clear_deletion_review(key)?;
+        self.emit_void("sync:health-changed");
         Ok(())
     }
 }

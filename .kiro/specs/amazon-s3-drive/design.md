@@ -14,6 +14,8 @@ Na reconciliação, o motor coleta o registro da última sincronização, o esta
 
 Uma pasta raiz previamente sincronizada indisponível bloqueia o início em vez de ser recriada vazia. DownloadOnly restaura ausências locais e preserva uma cópia local antes de aplicar exclusões remotas; UploadOnly não infere exclusões locais feitas com o app fechado.
 
+Marcadores de pasta do S3 (chaves terminadas em `/`) são registrados com seu ETag quando a pasta existe localmente ou é criada pela sincronização. Em modo bidirecional, a ausência de uma pasta já registrada gera uma revisão para o marcador. Restaurar recria a pasta, e confirmar remove o marcador condicionalmente no S3. Os arquivos da pasta seguem a revisão individual. Em UploadOnly, um evento de remoção de pasta enfileira a exclusão dos arquivos registrados que também desapareceram.
+
 ## Overview
 
 O Amazon S3 Drive é uma aplicação desktop cross-platform construída com **Tauri 2.x** (Rust + React/TypeScript). O aplicativo cria um drive virtual que sincroniza arquivos bidirecionalmente entre uma pasta local no computador do usuário e um bucket Amazon S3, operando em segundo plano via system tray.
@@ -114,30 +116,33 @@ sequenceDiagram
     FS->>FW: arquivo criado / modificado
     FW->>SE: LocalFsEvent::Created(path)
     SE->>SE: verificar exclusion patterns
-    SE->>CR: detect_conflict(file_entry, s3_info)
-    alt conflito detectado
-        CR-->>SE: ConflictInfo
-        SE->>FS: salvar cópia de conflito
-        SE-->>Frontend: emit conflict:detected
-    end
     SE->>QM: enqueue(Upload { key, path })
     QM->>QM: persistir no SQLite
+    SE->>SE: obter ETag registrado ou exigir ausência da chave
     alt size > 100 MB
         SE->>SC: upload_multipart(key, path)
         SC->>S3: CreateMultipartUpload
         loop partes ≥ 5 MB cada
             SC->>S3: UploadPart
         end
-        SC->>S3: CompleteMultipartUpload
+        SC->>S3: CompleteMultipartUpload com If-Match ou If-None-Match
     else size ≤ 100 MB
         SE->>SC: upload_file(key, path)
-        SC->>S3: PutObject
+        SC->>S3: PutObject com If-Match ou If-None-Match
     end
-    S3-->>SC: ETag
-    SC-->>SE: ETag
-    SE->>QM: mark_completed(id)
-    SE-->>Frontend: emit sync:file-status-changed(Synced)
+    alt gravação aceita
+        S3-->>SC: ETag
+        SC-->>SE: ETag
+        SE->>QM: mark_completed(id)
+        SE-->>Frontend: emit sync:file-status-changed(Synced)
+    else revisão divergente
+        SE->>SC: consultar revisão atual
+        SE->>CR: preservar conteúdo remoto divergente em cópia local
+        SE-->>Frontend: emit conflict:detected
+    end
 ```
+
+A criação usa `If-None-Match: *` e a atualização usa `If-Match` com o ETag registrado. O motor tenta abortar o multipart recusado e descarta sua retomada. No modo bidirecional, a ausência de uma revisão conhecida abre a revisão de exclusão. Uma cópia de conflito só é publicada se o ETag baixado corresponder ao observado. A decisão de manter o original local ou ambas as versões enfileira um envio condicionado à revisão apresentada, se a direção permitir envio. Manter a remota atualiza o arquivo local e o registro sem reenviar.
 
 ### Fluxo de Download
 
@@ -161,25 +166,41 @@ sequenceDiagram
             alt conflito
                 CR-->>SE: ConflictInfo
                 SE-->>Frontend: emit conflict:detected
+            else download necessário
+                SE->>QM: enqueue(Download { key, path })
             end
-            SE->>QM: enqueue(Download { key, path })
         end
     end
-    QM->>SC: download_file(key, temp_path)
+    SE->>SC: stage_download(key, path)
     SC->>S3: GetObject
     S3-->>SC: bytes + ETag
     SC->>FS: escrever em arquivo temporário
     SC->>SC: calcular MD5(temp_file)
-    alt checksum válido (MD5 == ETag)
-        SC->>FS: mover temp → caminho final
+    alt validação concluída
+        SE->>FS: conferir o destino e comparar o conteúdo com o registro
+        alt edição local divergente
+            SE->>CR: preservar temporário como cópia de conflito
+        else exclusão local de arquivo conhecido no modo bidirecional
+            SE->>SE: abrir revisão de exclusão
+        else destino compatível
+            SE->>FS: publicar temporário se o conteúdo mudou
+            SE-->>Frontend: emit sync:file-status-changed(Synced)
+        end
         SE->>QM: mark_completed(id)
-        SE-->>Frontend: emit sync:file-status-changed(Synced)
     else checksum inválido
         SC->>FS: descartar arquivo temporário
         SE->>QM: mark_failed(id, "checksum mismatch")
         SE-->>Frontend: emit sync:error
     end
 ```
+
+### Recuperação e encerramento
+
+Uma operação recuperada não deve sobrescrever uma decisão pendente. O motor verifica novamente o destino após a transferência e reutiliza o arquivo temporário validado para preservar uma cópia de conflito. Quando o destino não existe, a publicação falha se outro processo criar o arquivo antes da gravação.
+
+As tentativas individuais e em lote recolocam as operações com falha na fila do SQLite. O campo `has_failed_operations` de `get_sync_health` mantém a ação de repetição disponível após reinício, mesmo antes de eventos de arquivo chegarem à interface.
+
+Ao sair, o aplicativo solicita a parada do motor principal e dos buckets adicionais com um prazo conjunto de 60 segundos. O reinício do atualizador usa a parada já realizada antes de instalar. No próximo início, o motor recupera itens interrompidos em processamento.
 
 ### Decisões Arquiteturais
 
@@ -281,7 +302,9 @@ impl S3Client {
 Lógica de multipart upload:
 - Tamanho mínimo de parte: **5 MB** (exigência da API S3), exceto última parte
 - Tamanho padrão de parte: **8 MB**
-- Estado de retomada (UploadId + partes concluídas) salvo no SQLite por até **24 horas**
+- O SQLite guarda o identificador do upload e, em `parts_json`, a identidade da origem (tamanho, data de modificação e MD5) e as partes concluídas com seus hashes locais. O cliente só reutiliza registros com menos de **24 horas** e partes contíguas compatíveis com o plano atual.
+- Antes de enviar, o cliente calcula o MD5 em uma tarefa bloqueante. Durante o envio, confere os metadados e os hashes das partes reaproveitadas. Antes de concluir, compara o MD5 dos bytes processados com o inicial. O registro de sincronização usa esse hash validado.
+- Registros antigos sem identificação da origem, vencidos ou incompatíveis são descartados. O cliente tenta abortar o upload remoto inválido. Falhas transitórias de rede preservam o progresso dos uploads de sincronização.
 
 ### CredentialsManager
 
@@ -383,7 +406,19 @@ Localização do arquivo de configuração (via `dirs::config_dir()`):
 - **macOS**: `~/Library/Application Support/amazon-s3-drive/config.json`
 - **Linux**: `~/.config/amazon-s3-drive/config.json`
 
+### Proteção contra alterações em massa
+
+O monitor agrupa eventos locais em janelas de dois segundos antes de drenar a fila. O motor avalia separadamente as operações locais pendentes (envios de arquivos conhecidos, renomeações, movimentos e exclusões) e a reconciliação (alterações remotas e ausências locais no modo bidirecional). A conferência antecede a aplicação da listagem, inclusive antes de mover arquivos para a lixeira no modo somente download. A fila só processa itens até o maior identificador observado no lote.
+
+Quando o limite é atingido, o motor grava em `sync_meta.mass_review` do banco da sincronização um resumo e uma revisão calculada a partir do escopo, direção, origem, quantidade registrada, chaves e ações, incluindo hashes locais e ETags disponíveis. O registro bloqueia a reconciliação e a saída da fila. A troca de destino limpa a revisão junto aos demais dados da sincronização.
+
+`get_sync_health` e `list_sync_buckets` incluem o campo opcional `mass_review`, com até cinco exemplos. O comando `approve_mass_review` recebe `bucketId` (nulo para o principal) e `revision`. Com o motor ativo e online, o backend relê a fila ou a listagem e compara a revisão antes de liberar. Se a composição mudou, a interface recebe o resumo atualizado. Se o lote desapareceu, a pausa é removida. Fechar o painel não aprova operações.
+
 ### StatusMonitor
+
+O comando `get_sync_health` retorna o estado do motor principal, a fase da verificação (`Waiting`, `Checking`, `Verified` ou `Failed`), o horário UTC da última verificação bem-sucedida da sessão, as pendências de revisão e os contadores da fila. A interface consulta o comando ao receber `sync:health-changed` e a cada 2,5 segundos. Se a resposta não chegar em cinco segundos, a interface invalida a confirmação anterior e tenta novamente.
+
+O motor combina o estado dos arquivos com a conectividade, a verificação, as transferências ativas e as operações e revisões registradas no SQLite. A bandeja e os buckets adicionais usam o mesmo cálculo. A troca de destino limpa o histórico de verificação em memória. Falhas na paginação interrompem a listagem antes da reconciliação. Uma nova tentativa concluída encerra falhas anteriores da mesma operação, chave, caminho e parâmetros.
 
 O resumo de atividade usa o registro SQLite do bucket para mostrar o horário mais recente de sincronização de um arquivo. A interface deduplica por chave S3 os arquivos com erro, os conflitos e as revisões de exclusão. As revisões mantêm suas ações próprias, inclusive quando o arquivo já saiu do monitor.
 
@@ -1236,6 +1271,7 @@ Via Tauri's WebDriver API: fluxo completo de configuração → sync → status 
 
 - A barra de objetos separa o título dos controles e permite quebra de linha, preservando espaço para busca e navegação. A lista usa tipografia de interface nos nomes, linhas mais espaçosas e ações por ícones SVG com nomes acessíveis e dicas nativas.
 - Conclusão inicial e alertas de sincronização aparecem em uma pilha de toasts no canto inferior direito, sem deslocar a lista. Conflitos e erros permanecem disponíveis até resolução ou dispensa; a conclusão mantém os 5,5 segundos existentes.
+- Exclusões pendentes aparecem em uma faixa compacta com contagem e ação "Revisar exclusões", tanto no bucket principal quanto nos adicionais. A ação abre um painel lateral modal à direita, com rolagem independente, nome/pasta/origem por arquivo, destaque de conflitos e ações individuais. O rodapé fixo permite restaurar os selecionados ou confirmar somente as exclusões selecionadas sem conflito. Falhas preservam os itens ainda pendentes; ações ficam desabilitadas durante o processamento ou quando o bucket está pausado. Fechar ou pressionar Escape preserva as decisões pendentes e devolve o foco à origem; resolver todos fecha o painel. O toast persistente do bucket principal abre o mesmo painel; ele desaparece ao zerar as pendências e não aparece no gerenciamento de buckets.
 - Feedback de ações usa toast no canto superior direito. Sucessos desaparecem após 5,5 segundos; erros exigem dispensa. Revisão de exclusões e falhas de configuração permanecem junto ao contexto da ação.
 - Os temas claro e escuro compartilham as novas superfícies, foco de teclado e controles arredondados; animações respeitam a preferência por movimento reduzido.
 - A tela Armazenamento no menu lateral reúne a estimativa mensal, o volume total, a contagem de objetos e as principais extensões por volume. Ela consulta o comando existente ao abrir e acompanha as atualizações do monitor de arquivos.
@@ -1280,3 +1316,33 @@ Via Tauri's WebDriver API: fluxo completo de configuração → sync → status 
 ### Idioma
 
 O Tauri carrega a preferência do arquivo `language` no diretório de dados do aplicativo antes de criar a bandeja. O React consulta `get_language` antes de renderizar e usa inglês como padrão. Ao salvar pelo comando `set_language`, o React atualiza a interface e o Tauri atualiza o menu e a dica da bandeja. O catálogo português fica em `src/locales/pt-BR.json`.
+
+### Estimativa automática com consumo local
+
+A tela Storage substitui a simulação manual por totais mensais (UTC) persistidos em `transfer_usage` no SQLite. O escopo é endpoint, região e bucket, independente do prefixo ou da pasta local. A tabela é criada de modo compatível com bancos existentes e permanece após limpar o registro de sincronização.
+
+Envios e downloads concluídos pela sincronização, uploads de fallback em movimentações e restaurações de versões incrementam os totais. Não há reconstrução retroativa; transferências parciais, retransmissões, downloads por links externos e operações de outros aplicativos não são contabilizados. Falhas de persistência não repetem uma transferência já concluída.
+
+O comando `get_local_transfer_usage` retorna mês, bytes enviados/baixados e primeiro registro do mês. A interface consulta ao abrir e a cada cinco segundos. O custo combina o armazenamento mensal atual com os downloads registrados, usando tarifas regionais públicas; se indisponíveis, somente us-east-1 possui fallback de US$ 0,09/GB. Sem tarifa conhecida ou sem leitura do histórico, o total fica indisponível. Franquias compartilhadas não são presumidas. Requisições, recuperação e impostos permanecem fora da estimativa. Cost Explorer continua como consulta explícita separada.
+
+### Conexões AWS e sincronizações independentes
+
+O catálogo SQLite contém a tabela aditiva `aws_connections` com identificador local estável, nome, conta AWS verificada, região, modo de autenticação e opções de endpoint. Segredos permanecem exclusivamente no cofre do sistema, em uma entrada por conexão. A conexão `legacy` utiliza a entrada original `aws-credentials`; configurações anteriores sem `connection_id` continuam vinculadas a ela. A migração é idempotente e não move bancos, limpa filas ou altera fingerprints legados. O identificador previamente salvo em `aws-account.json`, quando válido, é aproveitado sem acesso à rede na inicialização.
+
+Cada `bucket_profiles.config` inclui `connection_id`, bucket, prefixo, pasta local, região e direção. Cada vínculo mantém seu banco, fila, monitor, conflitos e motor em `buckets/<id>`. Motores podem rodar simultaneamente; selecionar a atividade de um vínculo não interrompe os demais. Os fingerprints de conexões novas incluem seu identificador para impedir reutilização de histórico entre contas. A sincronização principal mantém a configuração e banco originais por compatibilidade.
+
+`list_aws_connections` lista somente metadados; `save_aws_connection` cadastra conexões e atualiza suas credenciais. Novas credenciais AWS são verificadas por STS GetCallerIdentity. Atualizações precisam manter a conta, endpoint e modo de autenticação; outra conta exige nova conexão. Na conexão legada sem identidade conhecida, tenta-se verificar a credencial anterior; se isso falhar e houver vínculos, a substituição é bloqueada. Endpoints S3 personalizados não enviam segredos ao STS; credenciais são utilizadas apenas no endpoint escolhido. IAM Role usa a identidade disponível no ambiente, não permite escolher roles arbitrárias.
+
+A atualização de credenciais serializa publicação, ciclo principal e catálogo, encerra e invalida somente os clientes S3 da conexão alterada e pausa seus vínculos persistidos. `save_credentials` preserva o contrato da configuração principal, delegando à mesma verificação de identidade sem arquivar nem remover sincronizações. Vínculos de outras conexões seguem em execução. Nenhuma credencial é retornada pelo catálogo ou persistida no SQLite.
+
+Descoberta/criação de buckets e cadastro de sincronização recebem a conexão explicitamente. O cadastro valida acesso ao prefixo e bloqueia pastas sobrepostas em qualquer conta, inclusive aliases do sistema. No mesmo endpoint/bucket, prefixos sobrepostos são bloqueados, inclusive entre conexões diferentes; prefixos disjuntos são permitidos com pastas independentes. Mudar as opções de autenticação da conexão legada que já tem vínculos adicionais requer nova conexão.
+
+A tela Conexões e sincronizações cadastra contas, atualiza credenciais e cria vínculos com conexão, bucket, prefixo, pasta e direção próprios. Cada cartão exibe a conexão e seu estado, com início, pausa e atividade independentes. Cadastro não inicia transferências automaticamente.
+
+## Navegação e atividade do bucket principal
+
+Arquivos continua sendo a tela inicial de uma configuração completa. Visão geral e Transferências usam o monitor do bucket principal e os eventos de progresso. O percentual representa a fração de arquivos monitorados com estado Synced. A atividade recente usa a data da atualização de estado. A fila agrupa arquivos ativos, pendentes e com erro. O filtro de sincronizados exibe o estado atual de cada arquivo. A atividade independente de cada vínculo adicional fica em Conexões.
+
+O botão de ações e o clique direito no explorador abrem o mesmo menu. A exclusão passa pela confirmação existente. O comando Tauri `preview_local_file` recebe a chave S3 e consulta o registro e o escopo da pasta local antes de ler até 2 MiB. A prévia usa texto UTF-8 sem interpretar marcação (TXT, MD, CSV, JSON e LOG) ou uma URL de objeto temporária para imagens PNG, JPEG, GIF e WebP. A política de conteúdo permite URLs blob para imagens. Não há download do S3 para gerar a prévia.
+
+Configurações permite saltar para seções e expande as opções avançadas quando necessário. O gráfico de custos divide a estimativa mensal entre armazenamento e saída de dados quando ambos os valores estão disponíveis e o total é positivo.

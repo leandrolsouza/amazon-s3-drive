@@ -1,13 +1,21 @@
 import { FormEvent, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { DeletionReviewPanel } from "../components/DeletionReviewPanel";
+import { MassReviewPanel } from "../components/MassReviewPanel";
+import type { MassReview } from "../types";
 import { BucketActivitySummary, filesNeedingAttention } from "../components/BucketActivitySummary";
 import { TrashDialog } from "../components/TrashDialog";
+import { Icon } from "../components/Icon";
+import { AwsConnections } from "../components/AwsConnections";
+import { useSyncStore } from "../store";
 import { formatBytes } from "./StatusView";
-import type { AppConfig, ConflictEvent, DeletionReview, FileStatus, GlobalSyncState } from "../types";
+import type { AppConfig, AwsConnection, ConflictEvent, DeletionReview, FileStatus, GlobalSyncState } from "../types";
 import { t } from "../i18n";
 
 interface BucketSummary {
+  mass_review?: MassReview | null;
+  connection_id: string;
+  sync_direction: string;
   id: number;
   bucket_name: string;
   aws_region: string;
@@ -21,6 +29,7 @@ interface BucketSummary {
 }
 
 interface BucketDetails {
+  last_success?: string | null;
   last_file_sync_time?: string | null;
   files: FileStatus[];
   logs: string[];
@@ -101,7 +110,7 @@ function BucketActivity({ bucket }: { bucket: BucketSummary }) {
       bucketId={id} formatSize={formatBytes} onClose={() => setTrashOpen(false)}
       onRestored={() => setRevision((value) => value + 1)} />}
     <BucketActivitySummary bucket={bucket.bucket_name} prefix={bucket.s3_prefix}
-      lastSync={details?.last_file_sync_time} activeCount={activeFiles.length}
+      lastSync={details?.last_file_sync_time} lastCheck={details?.last_success} activeCount={activeFiles.length}
       attentionCount={attentionKeys.size} filter={filter}
       onFilter={(next) => setFilter(filter === next ? "All" : next)} />
     <button type="button" className="btn-compact" onClick={() => setTrashOpen(true)}>{t("Trash")}</button>
@@ -160,6 +169,21 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
   const [notice, setNotice] = useState("");
   const [formError, setFormError] = useState("");
   const [mode, setMode] = useState<"existing" | "create">("existing");
+  const [connections, setConnections] = useState<AwsConnection[]>([]);
+  const [connectionId, setConnectionId] = useState(config?.connection_id || "legacy");
+  const [connectionsError, setConnectionsError] = useState("");
+  const [connectionBusy, setConnectionBusy] = useState(false);
+  const [direction, setDirection] = useState("Bidirectional");
+  const selectedConnection = connections.find((connection) => connection.id === connectionId);
+  const connectionName = (id: string) => connections.find((connection) => connection.id === id)?.name || t("Existing connection");
+
+  useEffect(() => {
+    let active = true;
+    invoke<AwsConnection[]>("list_aws_connections").then((result) => {
+      if (active) { setConnections(result ?? []); setConnectionsError(""); }
+    }).catch((error) => { if (active) setConnectionsError(String(error)); });
+    return () => { active = false; };
+  }, [revision]);
 
   useEffect(() => {
     let active = true;
@@ -186,6 +210,7 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
   }, [revision]);
 
   async function runFormAction(action: () => Promise<void>) {
+    if (busy || connectionBusy) return;
     setBusy(true);
     setFormError("");
     setNotice("");
@@ -204,13 +229,14 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
     const awsRegion = region.trim();
     void runFormAction(async () => {
       if (mode === "create") {
-        await invoke("create_s3_bucket", { bucketName, awsRegion });
+        await invoke("create_s3_bucket", { bucketName, awsRegion, connectionId });
         setMode("existing");
         setNotice(t("Bucket {0} was created. Choose a folder to set up sync.", bucketName));
         return;
       }
       const id = await invoke<number>("add_sync_bucket", {
-        input: { bucket_name: bucketName, aws_region: awsRegion, local_path: path.trim(), s3_prefix: prefix.trim() || null },
+        input: { bucket_name: bucketName, aws_region: awsRegion, local_path: path.trim(), s3_prefix: prefix.trim() || null,
+          connection_id: connectionId, sync_direction: direction },
       });
       setSelected(id);
       setRevision((value) => value + 1);
@@ -235,13 +261,23 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
   }
 
   return <div className="pane-container">
-    <header className="command-bar storage-header"><h2 className="pane-title">Buckets</h2></header>
+    <header className="command-bar storage-header"><h2 className="pane-title">{t("Connections and syncs")}</h2></header>
     <div className="storage-content bucket-page">
+      <AwsConnections connections={connections} disabled={busy} onBusyChange={setConnectionBusy} onSaved={(connection) => {
+        setConnections((current) => [...current.filter((item) => item.id !== connection.id), connection]);
+        setConnectionId(connection.id); setRegion(connection.aws_region); setDiscovered(null);
+        if ((config?.connection_id || "legacy") === connection.id) {
+          void invoke<boolean>("get_sync_running").then((running) => useSyncStore.getState().setSyncRunning(running)).catch(() => {});
+        }
+        setRevision((value) => value + 1);
+      }} />
+      {connectionsError && <p role="alert">{connectionsError}</p>}
       <section aria-label={t("Configured buckets")}>
         {config?.bucket_name && <article className="settings-group bucket-card">
           <div className="bucket-card-heading">
             <div>
-              <h3>{config.bucket_name}</h3>
+              <h3><Icon name="bucket"/>{config.bucket_name}</h3>
+              <p>{connectionName(config.connection_id || "legacy")}</p>
               <p>{t("Primary ·") + " "}{config.aws_region} · {primaryStatus}</p>
               <p className="mono">{config.local_path}</p>
             </div>
@@ -253,12 +289,13 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
         {buckets.map((bucket) => {
           const isChanging = Boolean(changing[bucket.id]) || bucket.busy;
           const error = bucketErrors[bucket.id] || bucket.error;
-          const status = isChanging ? t("Refreshing…") : error ? t("Error")
-            : bucket.running ? t(bucketStatus[bucket.state]) : bucket.enabled ? t("Waiting to start") : t("Paused");
+          const status = loadError ? t("Status unavailable") : isChanging ? t("Refreshing…") : error ? t("Error")
+            : bucket.mass_review ? t("Review required") : bucket.running ? t(bucketStatus[bucket.state]) : bucket.enabled ? t("Waiting to start") : t("Paused");
           return <article className="settings-group bucket-card" key={bucket.id}>
             <div className="bucket-card-heading">
               <div>
-                <h3>{bucket.bucket_name}</h3>
+                <h3><Icon name="bucket"/>{bucket.bucket_name}</h3>
+                <p>{connectionName(bucket.connection_id || "legacy")} · {t(bucket.sync_direction === "UploadOnly" ? "Upload only" : bucket.sync_direction === "DownloadOnly" ? "Download only" : "Bidirectional")}</p>
                 <p>{bucket.aws_region} · {status}{bucket.s3_prefix && ` · ${bucket.s3_prefix}`}</p>
                 <p className="mono">{bucket.local_path}</p>
               </div>
@@ -274,6 +311,9 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
               </div>
             </div>
             {error && <p className="field-error" role="alert">{error}</p>}
+            {bucket.mass_review && <MassReviewPanel key={bucket.mass_review.revision}
+              review={bucket.mass_review} bucket={bucket.bucket_name} bucketId={bucket.id}
+              enabled={bucket.running && !isChanging && bucket.state !== "Offline"} />}
             {selected === bucket.id && <BucketActivity key={bucket.id} bucket={bucket} />}
           </article>;
         })}
@@ -281,19 +321,26 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
       <section className="settings-group bucket-card" aria-labelledby="bucket-form-title">
         <div className="bucket-card-heading">
           <h3 id="bucket-form-title">{mode === "create" ? t("Create bucket on AWS") : t("Add existing bucket")}</h3>
-          <button type="button" className="btn-compact" disabled={busy || (mode === "existing" && Boolean(config?.endpoint_url?.trim()))}
+          <button type="button" className="btn-compact" disabled={busy || (mode === "existing" && Boolean(selectedConnection?.endpoint_url?.trim()))}
             onClick={() => { setMode(mode === "existing" ? "create" : "existing"); setNotice(""); setFormError(""); }}>
             {mode === "existing" ? t("Create a bucket") : t("Use an existing bucket")}
           </button>
         </div>
-        {!config?.bucket_name && <p>{t("Set up your AWS connection to use your buckets.")}{" "}
+        {connections.length === 0 && <p>{t("Set up your AWS connection to use your buckets.")}{" "}
           <button type="button" className="btn-compact" onClick={onOpenConfig}>{t("Open settings")}</button>
         </p>}
         <form className="site-form" onSubmit={submit}>
-          <fieldset className="bucket-fields" disabled={busy || !config?.bucket_name}>
+          <fieldset className="bucket-fields" disabled={busy || connectionBusy || !selectedConnection}>
+            <label>{t("AWS connection")}<select value={connectionId} onChange={(event) => {
+              setConnectionId(event.target.value); setDiscovered(null); setName(""); setNotice(""); setFormError("");
+              const connection = connections.find((connection) => connection.id === event.target.value);
+              if (connection) setRegion(connection.aws_region || "us-east-1");
+            }}>
+              {connections.map((connection) => <option key={connection.id} value={connection.id}>{connection.name}{connection.aws_account_id ? ` · ${connection.aws_account_id}` : ""}</option>)}
+            </select></label>
             {mode === "existing" && <div className="bucket-actions">
               <button type="button" className="btn-compact" onClick={() => void runFormAction(async () => {
-                setDiscovered(await invoke<DiscoveredBucket[]>("discover_s3_buckets"));
+                setDiscovered(await invoke<DiscoveredBucket[]>("discover_s3_buckets", { connectionId }));
               })}>{t("Find buckets in account")}</button>
               {discovered && (discovered.length > 0 ? <select aria-label={t("Buckets found")} value=""
                 onChange={(event) => {
@@ -320,6 +367,11 @@ export function BucketsPage({ config, primaryStatus, onOpenPrimary, onOpenConfig
                 </span>
               </div>
               <label>{t("S3 prefix (optional)")}<input type="text" value={prefix} onChange={(event) => setPrefix(event.target.value)} /></label>
+              <label>{t("Sync direction")}<select value={direction} onChange={(event) => setDirection(event.target.value)}>
+                <option value="Bidirectional">{t("Bidirectional")}</option>
+                <option value="UploadOnly">{t("Upload only")}</option>
+                <option value="DownloadOnly">{t("Download only")}</option>
+              </select></label>
             </> : <p>{t("The new bucket will be private with S3 Block Public Access enabled.")}</p>}
             <button type="submit" className="btn-primary-compact">
               {busy ? t("Please wait…") : mode === "create" ? t("Create bucket") : t("Add bucket")}

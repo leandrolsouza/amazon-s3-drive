@@ -2,6 +2,8 @@
 identifier = "allow-main-commands"
 description = "Commands used by the local desktop interface."
 commands.allow = [
+  "list_aws_connections",
+  "save_aws_connection",
   "get_config",
   "get_language",
   "set_language",
@@ -18,6 +20,7 @@ commands.allow = [
   "get_sync_status",
   "get_last_file_sync_time",
   "get_sync_running",
+  "get_sync_health",
   "get_queue_stats",
   "resolve_conflict",
   "get_deletion_reviews",
@@ -33,6 +36,7 @@ commands.allow = [
   "clear_sync_logs",
   "open_files_dialog",
   "import_files_to_drive",
+  "preview_local_file",
   "get_object_details",
   "list_object_versions",
   "restore_object_version",
@@ -45,7 +49,11 @@ commands.allow = [
   "batch_resync_objects",
   "batch_presigned_urls",
   "get_storage_analytics",
+  "get_local_transfer_usage",
+  "get_s3_public_prices",
+  "get_s3_monthly_spend",
   "list_sync_buckets",
+  "approve_mass_review",
   "add_sync_bucket",
   "set_bucket_sync_enabled",
   "get_bucket_details",

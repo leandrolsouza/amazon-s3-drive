@@ -1,4 +1,4 @@
-use crate::models::{CompletedPart, FileEntry, MultipartState, SyncState};
+use crate::models::{FileEntry, MultipartState, SyncState};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -52,6 +52,15 @@ CREATE TABLE IF NOT EXISTS deletion_reviews (
     payload TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS transfer_usage (
+    scope TEXT NOT NULL,
+    month TEXT NOT NULL,
+    upload_bytes INTEGER NOT NULL DEFAULT 0,
+    download_bytes INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    PRIMARY KEY (scope, month)
+);
+
 -- Índices para performance
 CREATE INDEX IF NOT EXISTS idx_queue_state_created
     ON sync_queue (state, created_at) WHERE state = 'Pending';
@@ -90,6 +99,48 @@ impl Database {
 
     pub fn connection(&self) -> Arc<Mutex<Connection>> {
         Arc::clone(&self.conn)
+    }
+
+    pub fn record_transfer(
+        &self,
+        scope: &str,
+        upload: bool,
+        bytes: u64,
+    ) -> Result<(), rusqlite::Error> {
+        let now = Utc::now();
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO transfer_usage (scope, month, upload_bytes, download_bytes, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scope, month) DO UPDATE SET
+             upload_bytes = upload_bytes + excluded.upload_bytes,
+             download_bytes = download_bytes + excluded.download_bytes",
+            params![
+                scope,
+                now.format("%Y-%m").to_string(),
+                if upload { bytes as i64 } else { 0 },
+                if upload { 0 } else { bytes as i64 },
+                now.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn monthly_transfer_usage(
+        &self,
+        scope: &str,
+    ) -> Result<crate::costs::TransferUsage, rusqlite::Error> {
+        let month = Utc::now().format("%Y-%m").to_string();
+        let usage = self.conn.lock().unwrap().query_row(
+            "SELECT upload_bytes, download_bytes, started_at FROM transfer_usage WHERE scope = ?1 AND month = ?2",
+            params![scope, month],
+            |row| Ok(crate::costs::TransferUsage { month: month.clone(), upload_bytes: row.get(0)?, download_bytes: row.get(1)?, started_at: row.get(2)? }),
+        ).optional()?;
+        Ok(usage.unwrap_or(crate::costs::TransferUsage {
+            month,
+            upload_bytes: 0,
+            download_bytes: 0,
+            started_at: None,
+        }))
     }
 
     pub fn last_file_sync_time(&self) -> Result<Option<String>, rusqlite::Error> {
@@ -219,8 +270,8 @@ impl Database {
 
     pub fn save_multipart_state(&self, state: &MultipartState) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
-        let parts_json =
-            serde_json::to_string(&state.completed_parts).unwrap_or_else(|_| "[]".to_string());
+        let parts_json = serde_json::to_string(&(&state.source, &state.completed_parts))
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         conn.execute(
             r#"
             INSERT INTO multipart_state (s3_key, upload_id, local_path, created_at, parts_json)
@@ -259,8 +310,9 @@ impl Database {
 
                 let created_at = DateTime::parse_from_rfc3339(&created_at_str)
                     .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                let completed_parts: Vec<CompletedPart> =
+                    .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                // Registros antigos contêm apenas a lista de partes, sem identidade da origem.
+                let (source, completed_parts) =
                     serde_json::from_str(&parts_json).unwrap_or_default();
 
                 Ok(MultipartState {
@@ -268,6 +320,7 @@ impl Database {
                     upload_id,
                     local_path,
                     created_at,
+                    source,
                     completed_parts,
                 })
             },
@@ -312,11 +365,59 @@ impl Database {
     pub fn clear_all_sync_data(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
-            "DELETE FROM deletion_reviews;\
+            "DELETE FROM sync_meta WHERE key='mass_review';\
+             DELETE FROM deletion_reviews;\
              DELETE FROM sync_queue;\
              DELETE FROM file_registry;\
              DELETE FROM multipart_state;",
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transfer_usage_tests {
+    use super::*;
+
+    #[test]
+    fn usage_survives_reopening_and_registry_reset_and_is_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        {
+            let db = Database::new(&path).unwrap();
+            db.record_transfer("bucket-a", true, 100).unwrap();
+            db.record_transfer("bucket-a", false, 200).unwrap();
+            db.record_transfer("bucket-a", false, 50).unwrap();
+            db.record_transfer("bucket-b", false, 999).unwrap();
+            db.clear_all_sync_data().unwrap();
+        }
+        let db = Database::new(&path).unwrap();
+        let usage = db.monthly_transfer_usage("bucket-a").unwrap();
+        assert_eq!(usage.upload_bytes, 100);
+        assert_eq!(usage.download_bytes, 250);
+        assert!(usage.started_at.is_some());
+        assert_eq!(
+            db.monthly_transfer_usage("bucket-b")
+                .unwrap()
+                .download_bytes,
+            999
+        );
+        assert_eq!(
+            db.monthly_transfer_usage("new-bucket")
+                .unwrap()
+                .download_bytes,
+            0
+        );
+        db.connection()
+            .lock()
+            .unwrap()
+            .execute("UPDATE transfer_usage SET month = '2000-01'", [])
+            .unwrap();
+        assert_eq!(
+            db.monthly_transfer_usage("bucket-a")
+                .unwrap()
+                .download_bytes,
+            0
+        );
     }
 }

@@ -7,6 +7,7 @@ export interface NotificationSettings {
 }
 
 export interface AppConfig {
+  connection_id?: string | null;
   bucket_name: string;
   local_path: string;
   s3_prefix: string | null;
@@ -26,6 +27,21 @@ export interface AppConfig {
   sync_direction?: "Bidirectional" | "UploadOnly" | "DownloadOnly" | string;
 }
 
+export interface AwsConnection {
+  id: string;
+  name: string;
+  aws_account_id: string | null;
+  aws_region: string;
+  use_iam_role: boolean;
+  endpoint_url: string | null;
+  force_path_style: boolean;
+}
+
+export interface CredentialsSaveResult {
+  account_changed: boolean;
+  config: AppConfig;
+}
+
 export interface AwsCredentials {
   access_key_id: string;
   secret_access_key: string;
@@ -41,6 +57,27 @@ export type SyncState =
   | { type: "Error"; message: string };
 
 export type GlobalSyncState = "UpToDate" | "Syncing" | "Error" | "Offline";
+
+export interface MassReview {
+  revision: string;
+  source: "queue" | "scan";
+  tracked: number;
+  affected: number;
+  deletions: number;
+  renames: number;
+  examples: string[];
+}
+
+export interface SyncHealth {
+  mass_review?: MassReview | null;
+  running: boolean;
+  state: GlobalSyncState;
+  verification: "Waiting" | "Checking" | "Verified" | "Failed";
+  last_success: string | null;
+  needs_review: boolean;
+  has_failed_operations: boolean;
+  queue: QueueStats;
+}
 
 export interface FileStatus {
   path: string;

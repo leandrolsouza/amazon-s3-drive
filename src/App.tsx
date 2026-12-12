@@ -2,8 +2,9 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { NotificationHandler } from "./components/NotificationHandler";
+import { MassReviewPanel } from "./components/MassReviewPanel";
 import { AppUpdateNotice } from "./components/AppUpdateNotice";
-import { DeletionReviewPanel } from "./components/DeletionReviewPanel";
+import { DeletionReviewPanel, DeletionReviewHandle } from "./components/DeletionReviewPanel";
 import { useSyncEvents } from "./hooks/useSyncEvents";
 import { ConfigurationPage } from "./pages/ConfigurationPage";
 import { BucketsPage } from "./pages/BucketsPage";
@@ -16,15 +17,17 @@ import { LogsView } from "./pages/LogsView";
 import { StatusView, formatBytes } from "./pages/StatusView";
 import { syncScope, useSyncStore } from "./store";
 import "./styles.css";
+import "./workspace.css";
+import { ActivityPage } from "./pages/ActivityPage";
 import { syncPresentation } from "./syncPresentation";
-import { AppConfig, DeletionReview } from "./types";
+import { AppConfig, DeletionReview, SyncHealth } from "./types";
 import { runSyncCommand } from "./syncCommands";
 import { initializeLocale, locale, t } from "./i18n";
 
 export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar = false }) => {
   useSyncEvents();
 
-  const [activeTab, setActiveTab] = useState<"config" | "status" | "logs" | "storage" | "sites" | "buckets">(
+  const [activeTab, setActiveTab] = useState<"config" | "status" | "logs" | "storage" | "sites" | "buckets" | "overview" | "transfers">(
     useSyncStore.getState().config?.bucket_name.trim() && useSyncStore.getState().config?.local_path.trim() ? "status" : "config"
   );
   const [sitesVisited, setSitesVisited] = useState(false);
@@ -48,11 +51,13 @@ export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar =
 
   const config = useSyncStore((s) => s.config);
   const bucketScope = syncScope(config);
+  const deletionReviewRef = useRef<DeletionReviewHandle>(null);
   const [reviewSnapshot, setReviewSnapshot] = useState<{ scope: string; reviews: DeletionReview[] }>();
   const updateReviews = React.useCallback((reviews: DeletionReview[]) => {
     setReviewSnapshot({ scope: bucketScope, reviews });
   }, [bucketScope]);
   const presentation = syncPresentation(useSyncStore());
+  const health = useSyncStore((s) => s.health);
   const [folderError, setFolderError] = useState(false);
   const fileStatuses = useSyncStore((s) => s.fileStatuses);
   const transferProgress = useSyncStore((s) => s.transferProgress);
@@ -183,28 +188,48 @@ export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar =
   useEffect(() => {
     let disposed = false;
     let loading = false;
+    let refreshPending = false;
     const refresh = async () => {
       const before = useSyncStore.getState();
-      if (loading || before.syncAction) return;
+      if (disposed || before.syncAction) return;
+      if (loading) {
+        refreshPending = true;
+        return;
+      }
       const canApply = () => {
         const current = useSyncStore.getState();
         return !disposed && !current.syncAction && current.syncRunning === before.syncRunning && current.config === before.config;
       };
       loading = true;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
-        const running = await invoke<boolean>("get_sync_running");
-        if (canApply())
-          useSyncStore.getState().setSyncRunning(typeof running === "boolean" ? running : null);
+        const health = await Promise.race([
+          invoke<SyncHealth>("get_sync_health"),
+          new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 5000); }),
+        ]);
+        if (canApply()) {
+          const valid = typeof health?.running === "boolean" && typeof health.queue?.pending_count === "number";
+          useSyncStore.getState().setHealth(valid ? health : null);
+        }
       } catch {
-        if (canApply())
-          useSyncStore.getState().setSyncRunning(null);
+        if (canApply()) useSyncStore.getState().setHealth(null);
       } finally {
+        clearTimeout(timeout);
         loading = false;
+        if (refreshPending) {
+          refreshPending = false;
+          void refresh();
+        }
       }
     };
     void refresh();
+    const subscription = listen("sync:health-changed", refresh).catch(() => undefined);
     const timer = setInterval(refresh, 2500);
-    return () => { disposed = true; clearInterval(timer); };
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      void subscription.then((unlisten) => unlisten?.());
+    };
   }, []);
 
   const totalBytes = fileStatuses.reduce(
@@ -228,8 +253,10 @@ export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar =
     icon: React.ComponentProps<typeof Icon>["name"];
     count?: number;
   }[] = [
+    { tab: "overview", label: t("Overview"), icon: "overview" },
     { tab: "status", label: t("Files"), icon: "list", count: fileStatuses.length },
-    { tab: "buckets", label: "Buckets", icon: "bucket" },
+    { tab: "transfers", label: t("Transfers"), icon: "transfer", count: fileStatuses.filter(file => file.state.type === "Syncing" || file.state.type === "Pending").length || undefined },
+    { tab: "buckets", label: t("Connections"), icon: "bucket" },
     { tab: "storage", label: t("Storage"), icon: "chart" },
     { tab: "sites", label: "Sites", icon: "link" },
     { tab: "config", label: t("Settings"), icon: "settings", count: alertCount || undefined },
@@ -280,7 +307,7 @@ export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar =
                   <span>{label}</span>
                 </span>
                 {count !== undefined && (
-                  <span className={tab === "status" ? "sidebar-counter" : "sidebar-counter counter-alert"}>
+                  <span className={tab === "status" || tab === "transfers" ? "sidebar-counter" : "sidebar-counter counter-alert"}>
                     {count}
                   </span>
                 )}
@@ -331,7 +358,7 @@ export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar =
               className="theme-switch"
               onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
             >
-              <span className="theme-switch-label">{t("Appearance")}</span>
+              <Icon name={theme === "dark" ? "moon" : "sun"} /><span className="theme-switch-label">{t("Appearance")}</span>
               <span className="theme-switch-value mono">
                 {theme === "dark" ? t("DARK") : t("LIGHT")}
               </span>
@@ -342,14 +369,22 @@ export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar =
         {/* Painel Central */}
         <div className="workspace-pane">
           <AppUpdateNotice />
-          <NotificationHandler onOpenConfig={() => setActiveTab("config")} />
+          {health?.mass_review && config && (
+            <MassReviewPanel key={health.mass_review.revision} review={health.mass_review}
+              bucket={config.bucket_name} enabled={health.running && health.state !== "Offline"} />
+          )}
+          <NotificationHandler
+            onOpenConfig={() => setActiveTab("config")}
+            pendingDeletions={activeTab !== "buckets" && reviewSnapshot?.scope === bucketScope ? reviewSnapshot.reviews.length : 0}
+            onReviewDeletions={() => deletionReviewRef.current?.open()}
+          />
           {showTrayHint && (
             <div role="status" className="banner">
               {t("The app stays open in the system tray when you close this window. Use the tray menu to reopen or quit it.")}
               <button type="button" onClick={dismissTrayHint}>{t("Dismiss")}</button>
             </div>
           )}
-          {activeTab !== "buckets" && <DeletionReviewPanel key={bucketScope} onReviewsChange={updateReviews} />}
+          {activeTab !== "buckets" && <DeletionReviewPanel ref={deletionReviewRef} key={bucketScope} onReviewsChange={updateReviews} />}
           {startupError && (
             <div role="alert" className="banner banner-error">
               {t("Could not start sync:") + " "}{startupError}
@@ -389,7 +424,9 @@ export const App: React.FC<{ windowsTitleBar?: boolean }> = ({ windowsTitleBar =
                   />
                 </div>
               )}
-              {activeTab === "buckets" ? (
+              {activeTab === "overview" || activeTab === "transfers" ? (
+                <ActivityPage key={bucketScope} overview={activeTab === "overview"} status={presentation.text} navigate={setActiveTab} />
+              ) : activeTab === "buckets" ? (
               <BucketsPage config={config} primaryStatus={presentation.text}
                 onOpenPrimary={() => setActiveTab("status")} onOpenConfig={() => setActiveTab("config")} />
             ) : activeTab === "storage" ? (

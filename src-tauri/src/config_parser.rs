@@ -98,7 +98,11 @@ impl ConfigParser {
         if bucket_trimmed.is_empty() {
             errors.push(ValidationError {
                 field: "bucket_name".to_string(),
-                reason: tr("The S3 bucket name is required.", "O nome do bucket S3 é obrigatório.").to_string(),
+                reason: tr(
+                    "The S3 bucket name is required.",
+                    "O nome do bucket S3 é obrigatório.",
+                )
+                .to_string(),
             });
         } else {
             let bucket_re = Regex::new(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$").unwrap();
@@ -113,7 +117,11 @@ impl ConfigParser {
         if config.local_path.trim().is_empty() {
             errors.push(ValidationError {
                 field: "local_path".to_string(),
-                reason: tr("The local folder path is required.", "O caminho da pasta local é obrigatório.").to_string(),
+                reason: tr(
+                    "The local folder path is required.",
+                    "O caminho da pasta local é obrigatório.",
+                )
+                .to_string(),
             });
         }
 
@@ -127,15 +135,19 @@ impl ConfigParser {
         if region_trimmed.is_empty() {
             errors.push(ValidationError {
                 field: "aws_region".to_string(),
-                reason: tr("The AWS region is required.", "A região AWS é obrigatória.").to_string(),
+                reason: tr("The AWS region is required.", "A região AWS é obrigatória.")
+                    .to_string(),
             });
         } else if !has_custom_endpoint || region_trimmed != "auto" {
             let region_re = Regex::new(r"^[a-z]{2}-[a-z]+-\d$").unwrap();
             if !region_re.is_match(region_trimmed) {
                 errors.push(ValidationError {
                     field: "aws_region".to_string(),
-                    reason: tr("Invalid AWS region format (e.g. us-east-1, sa-east-1).", "Formato de região AWS inválido (ex: us-east-1, sa-east-1).")
-                        .to_string(),
+                    reason: tr(
+                        "Invalid AWS region format (e.g. us-east-1, sa-east-1).",
+                        "Formato de região AWS inválido (ex: us-east-1, sa-east-1).",
+                    )
+                    .to_string(),
                 });
             }
         }
@@ -150,8 +162,11 @@ impl ConfigParser {
         if config.sync_interval_secs == 0 || config.sync_interval_secs > 60 {
             errors.push(ValidationError {
                 field: "sync_interval_secs".to_string(),
-                reason: tr("The sync interval must be between 1 and 60 seconds.", "O intervalo de sincronização deve estar entre 1 e 60 segundos.")
-                    .to_string(),
+                reason: tr(
+                    "The sync interval must be between 1 and 60 seconds.",
+                    "O intervalo de sincronização deve estar entre 1 e 60 segundos.",
+                )
+                .to_string(),
             });
         }
 
@@ -160,7 +175,12 @@ impl ConfigParser {
             if let Err(e) = glob::Pattern::new(pattern) {
                 errors.push(ValidationError {
                     field: "exclusion_patterns".to_string(),
-                    reason: crate::language::localized_format!("Invalid glob pattern '{}': {}", "Padrão glob inválido '{}': {}", pattern, e),
+                    reason: crate::language::localized_format!(
+                        "Invalid glob pattern '{}': {}",
+                        "Padrão glob inválido '{}': {}",
+                        pattern,
+                        e
+                    ),
                 });
             }
         }
@@ -213,6 +233,7 @@ mod tests {
                     use_iam_role,
                 )| {
                     AppConfig {
+                        connection_id: None,
                         bucket_name,
                         local_path,
                         s3_prefix,
@@ -327,6 +348,7 @@ mod tests {
     #[test]
     fn test_validate_invalid_glob_pattern() {
         let config = AppConfig {
+            connection_id: None,
             bucket_name: "my-valid-bucket".to_string(),
             local_path: "/tmp/s3drive".to_string(),
             s3_prefix: None,

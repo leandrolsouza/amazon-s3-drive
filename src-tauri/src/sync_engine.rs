@@ -1,10 +1,10 @@
-use crate::language::tr;
 use crate::config_parser::{parse_s3_endpoint, s3_endpoint_error};
 use crate::conflict_resolver::ConflictResolver;
 use crate::db::Database;
 use crate::file_watcher::FileWatcher;
+use crate::language::tr;
 use crate::models::{
-    AppConfig, ConflictEvent, ConflictInfo, ExtensionStat, FileEntry, FileStatusEvent,
+    AppConfig, ConflictEvent, ConflictInfo, ExtensionStat, FileEntry, FileStatusEvent, GlobalSyncState,
     InitialCompleteEvent, LocalFsEvent, ObjectDetailedMetadata, S3Error, S3ObjectVersion,
     StorageAnalytics, SyncError, SyncErrorEvent, SyncOperation, SyncOperationType, SyncState,
     TransferProgressEvent,
@@ -12,7 +12,7 @@ use crate::models::{
 use crate::network_detector::NetworkDetector;
 use crate::queue_manager::QueueManager;
 use crate::s3_client::{
-    compute_md5, ensure_dir_exists, transfer_temp_file, S3Client, TRANSFER_TEMP_PREFIX,
+    compute_md5, ensure_dir_exists, transfer_temp_file, S3Client, UploadGuard, TRANSFER_TEMP_PREFIX,
 };
 use crate::status_monitor::StatusMonitor;
 use chrono::{DateTime, Utc};
@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "deletion_review.rs"]
 mod deletion_review;
+mod mass_review;
+pub use mass_review::MassReview;
 mod reconciliation;
 mod trash;
 use reconciliation::SyncDirection;
@@ -155,7 +157,11 @@ fn require_local_path(path: &Path, base: &Path) -> Result<(), SyncError> {
         Ok(())
     } else {
         Err(SyncError::Io(
-            tr("The path is outside the sync folder or redirects elsewhere.", "Caminho fora da pasta de sincronização ou com redirecionamento.").into(),
+            tr(
+                "The path is outside the sync folder or redirects elsewhere.",
+                "Caminho fora da pasta de sincronização ou com redirecionamento.",
+            )
+            .into(),
         ))
     }
 }
@@ -169,7 +175,13 @@ fn scoped_key<'a>(key: &'a str, cfg: &AppConfig) -> Result<&'a str, SyncError> {
             .and_then(|suffix| suffix.strip_prefix('/'))
     };
     relative.filter(|key| !key.is_empty()).ok_or_else(|| {
-        SyncError::Config(tr("The S3 key must be within the sync prefix.", "A chave S3 deve pertencer ao prefixo de sincronização.").into())
+        SyncError::Config(
+            tr(
+                "The S3 key must be within the sync prefix.",
+                "A chave S3 deve pertencer ao prefixo de sincronização.",
+            )
+            .into(),
+        )
     })
 }
 
@@ -191,7 +203,13 @@ fn safe_relative_path(relative: &str, base: &Path) -> Result<PathBuf, SyncError>
                     || part.ends_with(['.', ' '])
                     || windows_device_name(part)))
         {
-            return Err(SyncError::Io(tr("Invalid key or local path.", "Chave ou caminho local inválido.").into()));
+            return Err(SyncError::Io(
+                tr(
+                    "Invalid key or local path.",
+                    "Chave ou caminho local inválido.",
+                )
+                .into(),
+            ));
         }
         path.push(part);
     }
@@ -255,7 +273,7 @@ pub fn apply_s3_prefix(key: String, prefix: &Option<String>) -> String {
 /// Gera um identificador de identidade de sincronização a partir dos campos que definem
 /// o destino e a origem dos arquivos. Usado para detectar troca de configuração entre sessões.
 pub fn config_fingerprint(config: &AppConfig) -> String {
-    format!(
+    let scope = format!(
         "{}|{}|{}|{}|{}",
         config.bucket_name.trim(),
         config.local_path.trim(),
@@ -266,7 +284,11 @@ pub fn config_fingerprint(config: &AppConfig) -> String {
             .as_deref()
             .unwrap_or("")
             .trim_matches('/')
-    )
+    );
+    match config.connection_id.as_deref().filter(|id| *id != "legacy") {
+        Some(id) => format!("{scope}|connection:{id}"),
+        None => scope,
+    }
 }
 
 /// Verifica se o arquivo corresponde a algum padrão glob de exclusão (Requisito 9.3, 9.4, 9.8)
@@ -293,6 +315,39 @@ struct SyncWorker {
     sync_now: Arc<Notify>,
 }
 
+struct PendingConflict {
+    key: String,
+    copy: String,
+    etag: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Debug)]
+pub enum Verification {
+    #[default]
+    Waiting,
+    Checking,
+    Verified,
+    Failed,
+}
+
+#[derive(Default)]
+struct CheckStatus {
+    phase: Verification,
+    last_success: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+pub struct SyncHealth {
+    pub mass_review: Option<MassReview>,
+    pub running: bool,
+    pub state: GlobalSyncState,
+    pub verification: Verification,
+    pub last_success: Option<DateTime<Utc>>,
+    pub needs_review: bool,
+    pub has_failed_operations: bool,
+    pub queue: crate::models::QueueStats,
+}
+
 pub struct SyncEngine {
     config: Arc<RwLock<AppConfig>>,
     s3_client: Arc<RwLock<Option<S3Client>>>,
@@ -307,9 +362,12 @@ pub struct SyncEngine {
     retry_policy: RetryPolicy,
     watcher: Arc<Mutex<Option<FileWatcher>>>,
     reconciliation_lock: tokio::sync::Mutex<()>,
+    batch_lock: tokio::sync::Mutex<()>,
     worker: tokio::sync::Mutex<Option<SyncWorker>>,
     stopping: AtomicBool,
-    pending_conflicts: Mutex<HashMap<String, String>>,
+    pending_conflicts: Mutex<HashMap<String, PendingConflict>>,
+    check: Arc<Mutex<CheckStatus>>,
+    rescan_needed: AtomicBool,
 }
 
 impl SyncEngine {
@@ -336,9 +394,12 @@ impl SyncEngine {
             retry_policy: RetryPolicy::default(),
             watcher: Arc::new(Mutex::new(None)),
             reconciliation_lock: tokio::sync::Mutex::new(()),
+            batch_lock: tokio::sync::Mutex::new(()),
             worker: tokio::sync::Mutex::new(None),
             stopping: AtomicBool::new(false),
             pending_conflicts: Mutex::new(HashMap::new()),
+            check: Arc::default(),
+            rescan_needed: AtomicBool::new(false),
         }
     }
 
@@ -351,11 +412,16 @@ impl SyncEngine {
         *self.s3_client.write().unwrap() = Some(client);
     }
 
+    pub(crate) fn invalidate_s3_client(&self) {
+        *self.s3_client.write().unwrap() = None;
+    }
+
     pub fn reload_config(&self, new_config: AppConfig) {
         let mut config = self.config.write().unwrap();
         let identity_changed = config_fingerprint(&config) != config_fingerprint(&new_config);
         if identity_changed {
             *self.s3_client.write().unwrap() = None;
+            *self.check.lock().unwrap() = CheckStatus::default();
         }
         *config = new_config;
         drop(config);
@@ -378,7 +444,11 @@ impl SyncEngine {
         let config = self.config.read().unwrap();
         let client = self.s3_client.read().unwrap().clone().ok_or_else(|| {
             SyncError::Credentials(
-                tr("The S3 client has not been initialized. Start sync first.", "Cliente S3 não inicializado. Inicie a sincronização primeiro.").into(),
+                tr(
+                    "The S3 client has not been initialized. Start sync first.",
+                    "Cliente S3 não inicializado. Inicie a sincronização primeiro.",
+                )
+                .into(),
             )
         })?;
         Ok((config.clone(), client))
@@ -386,6 +456,84 @@ impl SyncEngine {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn health(&self) -> SyncHealth {
+        let running = self.is_running();
+        let (verification, last_success) = {
+            let check = self.check.lock().unwrap();
+            (check.phase, check.last_success)
+        };
+        let queue_state = self
+            .db
+            .connection()
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sync_queue WHERE state='Pending'),
+                 EXISTS(SELECT 1 FROM sync_queue WHERE state='Processing'),
+                 EXISTS(SELECT 1 FROM sync_queue WHERE state='Failed'),
+                 EXISTS(SELECT 1 FROM deletion_reviews)",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, usize>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            );
+        let queue_unavailable = queue_state.is_err();
+        let (pending_count, processing, failed, review) = queue_state.unwrap_or_default();
+        let mass_review = self.mass_review();
+        let invalid_review = mass_review.is_err();
+        let mass_review = mass_review.unwrap_or_default();
+        let needs_review =
+            mass_review.is_some() || review || !self.pending_conflicts.lock().unwrap().is_empty();
+        let files = self.status_monitor.global_state();
+        let state = if !self.network_detector.is_online() || files == GlobalSyncState::Offline {
+            GlobalSyncState::Offline
+        } else if queue_unavailable || invalid_review
+            || verification == Verification::Failed
+            || failed
+            || files == GlobalSyncState::Error
+        {
+            GlobalSyncState::Error
+        } else if !running
+            || verification != Verification::Verified
+            || needs_review
+            || processing
+            || pending_count > 0
+            || self.active_transfers.load(Ordering::SeqCst) > 0
+        {
+            GlobalSyncState::Syncing
+        } else {
+            files
+        };
+        SyncHealth {
+            mass_review,
+            running,
+            state,
+            verification,
+            last_success,
+            needs_review,
+            has_failed_operations: failed,
+            queue: crate::models::QueueStats {
+                pending_count,
+                is_full: pending_count >= crate::queue_manager::QUEUE_MAX_SIZE,
+            },
+        }
+    }
+
+    fn report_check(&self, phase: Verification) {
+        let mut check = self.check.lock().unwrap();
+        check.phase = phase;
+        if phase == Verification::Verified {
+            check.last_success = Some(Utc::now());
+        }
+        drop(check);
+        self.emit_void("sync:health-changed");
     }
 
     pub fn status_monitor(&self) -> Arc<StatusMonitor> {
@@ -426,7 +574,11 @@ impl SyncEngine {
         let cfg = self.get_config();
         if cfg.local_path.trim().is_empty() {
             return Err(SyncError::Config(
-                tr("The local folder path is not configured.", "Caminho da pasta local não configurado.").to_string(),
+                tr(
+                    "The local folder path is not configured.",
+                    "Caminho da pasta local não configurado.",
+                )
+                .to_string(),
             ));
         }
 
@@ -448,7 +600,8 @@ impl SyncEngine {
         // Requisito 1.1 e 1.6: criar Pasta_Local se não existir; falhar se inválida/inacessível
         fs::create_dir_all(&local_dir).map_err(|e| {
             SyncError::Io(crate::language::localized_format!(
-                "Could not create or access local folder '{}': {}", "Não foi possível criar ou acessar a pasta local '{}': {}",
+                "Could not create or access local folder '{}': {}",
+                "Não foi possível criar ou acessar a pasta local '{}': {}",
                 local_dir.display(),
                 e
             ))
@@ -458,18 +611,27 @@ impl SyncEngine {
 
         // Requisito 1.7 e 4.6: testar acesso ao bucket antes de iniciar
         let client_opt = self.s3_client.read().unwrap().clone();
-        if let Some(client) = client_opt {
-            client.test_prefix_access(cfg.s3_prefix.as_deref()).await.map_err(|e| {
-                self.emit_void("credentials:invalid");
-                SyncError::Credentials(crate::language::localized_format!(
-                    "Could not access S3 bucket '{}': {}", "Falha ao acessar o bucket S3 '{}': {}",
-                    cfg.bucket_name, e
-                ))
-            })?;
+        if let Some(client) = &client_opt {
+            client
+                .test_prefix_access(cfg.s3_prefix.as_deref())
+                .await
+                .map_err(|e| {
+                    self.emit_void("credentials:invalid");
+                    SyncError::Credentials(crate::language::localized_format!(
+                        "Could not access S3 bucket '{}': {}",
+                        "Falha ao acessar o bucket S3 '{}': {}",
+                        cfg.bucket_name,
+                        e
+                    ))
+                })?;
             self.network_detector.set_online(true);
         } else {
             return Err(SyncError::Credentials(
-                tr("The S3 client or credentials are not configured.", "Cliente S3 / credenciais não configurados.").to_string(),
+                tr(
+                    "The S3 client or credentials are not configured.",
+                    "Cliente S3 / credenciais não configurados.",
+                )
+                .to_string(),
             ));
         }
 
@@ -485,14 +647,17 @@ impl SyncEngine {
             self.pending_conflicts.lock().unwrap().clear();
         }
 
-        self.running.store(true, Ordering::SeqCst);
+        self.report_check(Verification::Waiting);
+        self.rescan_needed.store(false, Ordering::SeqCst);
         self.initial_sync_done.store(false, Ordering::SeqCst);
 
         // Configurar callback de conectividade para emitir eventos e drenar fila ao reconectar (Requisito 8.3)
         let emitter = Arc::clone(&self.emitter);
         let reconnected = Arc::new(tokio::sync::Notify::new());
         let reconnect_signal = Arc::clone(&reconnected);
+        let check = Arc::clone(&self.check);
         self.network_detector.on_state_change(move |online| {
+            check.lock().unwrap().phase = Verification::Waiting;
             if online {
                 emitter.emit_json("network:online", serde_json::Value::Null);
                 reconnect_signal.notify_one();
@@ -511,7 +676,9 @@ impl SyncEngine {
                 ))
             })
             .unwrap_or_else(|| "s3.amazonaws.com:443".into());
-        self.network_detector.start(&probe_address);
+        if client_opt.as_ref().is_some_and(S3Client::uses_network) {
+            self.network_detector.start(&probe_address);
+        }
 
         // Iniciar FileWatcher
         let (fs_tx, mut fs_rx) = mpsc::channel::<LocalFsEvent>(256);
@@ -520,13 +687,19 @@ impl SyncEngine {
         *self.watcher.lock().unwrap() = Some(fw);
 
         // Recuperar operações interrompidas por crash ou fechamento forçado (Requisito 8.6)
-        let _ = self.queue_manager.recover_interrupted_items();
+        self.queue_manager.recover_interrupted_items()?;
 
         // Primeira varredura inicial: remota + local (Requisito 1.2, 10.1)
         self.poll_remote_changes().await?;
         self.process_queue().await?;
-        self.scan_local_directory().await?;
-        self.process_queue().await?;
+        if self.mass_review()?.is_none() {
+            self.scan_local_directory().await?;
+            self.process_queue().await?;
+        } else {
+            self.rescan_needed.store(true, Ordering::SeqCst);
+        }
+        self.running.store(true, Ordering::SeqCst);
+        self.emit_void("sync:health-changed");
 
         let engine = Arc::clone(self);
         let cancel = CancellationToken::new();
@@ -540,49 +713,88 @@ impl SyncEngine {
             };
             let poll = next_poll();
             tokio::pin!(poll);
+            let mut flush_at = None;
+            let mut check_deletions = false;
             loop {
                 let poll_remote = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
                     _ = reconnected.notified() => {
-                        let _ = engine.queue_manager.requeue_failed_items();
+                        if engine.queue_manager.requeue_failed_items().is_err() {
+                            engine.report_check(Verification::Failed);
+                        }
                         true
                     }
                     _ = manual_check.notified() => true,
                     _ = &mut poll => true,
+                    _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
+                        flush_at = None;
+                        std::mem::take(&mut check_deletions)
+                    }
                     event = fs_rx.recv() => {
                         let Some(event) = event else { break; };
-                        // A exclusão bidirecional chama poll_remote_changes, que adquire o lock.
+                        flush_at.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
+                        if matches!(&event, LocalFsEvent::Deleted(_))
+                            && matches!(SyncDirection::from_config(&engine.get_config()), SyncDirection::Bidirectional) {
+                            check_deletions = true;
+                            continue;
+                        }
                         let _guard = if matches!(&event, LocalFsEvent::Deleted(_)) {
                             None
                         } else {
                             Some(engine.reconciliation_lock.lock().await)
                         };
-                        let _ = engine.process_local_event(event).await;
-                        false
+                        if engine.process_local_event(event).await.is_err() {
+                            engine.rescan_needed.store(true, Ordering::SeqCst);
+                            engine.report_check(Verification::Failed);
+                        }
+                        continue;
                     }
                 };
                 if poll_remote {
                     if engine.network_detector.is_online() {
-                        let _ = engine.poll_remote_changes().await;
+                        if engine.poll_remote_changes().await.is_err() {
+                            engine.status_monitor.log_error("SyncEngine", tr(
+                                "Sync check failed.", "Falha na verificação da sincronização.",
+                            ));
+                        }
                     }
                     poll.set(next_poll());
                 }
-                let _ = engine.process_queue().await;
+                if flush_at.is_none() && engine.process_queue().await.is_err() {
+                    engine.report_check(Verification::Failed);
+                }
             }
+            engine.running.store(false, Ordering::SeqCst);
+            engine.emit_void("sync:health-changed");
         });
-        *worker = Some(SyncWorker { cancel, task, sync_now });
+        *worker = Some(SyncWorker {
+            cancel,
+            task,
+            sync_now,
+        });
 
         Ok(())
     }
 
     pub async fn request_remote_sync(&self) -> Result<(), String> {
         let worker = self.worker.lock().await;
-        let worker = worker.as_ref().filter(|worker| !worker.task.is_finished()).ok_or_else(|| {
-            tr("Start synchronization before requesting a check.", "Inicie a sincronização antes de solicitar uma verificação.").to_string()
-        })?;
+        let worker = worker
+            .as_ref()
+            .filter(|worker| !worker.task.is_finished())
+            .ok_or_else(|| {
+                tr(
+                    "Start synchronization before requesting a check.",
+                    "Inicie a sincronização antes de solicitar uma verificação.",
+                )
+                .to_string()
+            })?;
         if !self.network_detector.is_online() {
-            return Err(tr("The app is offline. Try again when it reconnects.", "O app está offline. Tente novamente quando a conexão voltar.").to_string());
+            return Err(tr(
+                "The app is offline. Try again when it reconnects.",
+                "O app está offline. Tente novamente quando a conexão voltar.",
+            )
+            .to_string());
         }
         worker.sync_now.notify_one();
         Ok(())
@@ -593,6 +805,7 @@ impl SyncEngine {
         let mut worker = self.worker.lock().await;
         self.stopping.store(true, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
+        self.report_check(Verification::Waiting);
         if let Some(worker) = worker.as_ref() {
             worker.cancel.cancel();
         }
@@ -607,6 +820,8 @@ impl SyncEngine {
             let _ = (&mut worker.task).await;
         }
         *worker = None;
+        // Inclui lotes iniciados por comandos manuais fora da tarefa do watcher.
+        let _batch = self.batch_lock.lock().await;
         self.drain_active_transfers().await;
         self.stopping.store(false, Ordering::SeqCst);
         Ok(())
@@ -714,27 +929,36 @@ impl SyncEngine {
                 if is_excluded(&path, &cfg.exclusion_patterns) {
                     return Ok(());
                 }
-                let s3_key = apply_s3_prefix(local_path_to_s3_key(&path, &base), &cfg.s3_prefix);
-                if let Some(entry) = self
-                    .db
-                    .get_file_entry_by_key(&s3_key)
-                    .map_err(|e| SyncError::Queue(e.to_string()))?
-                {
-                    if cfg.sync_direction.eq_ignore_ascii_case("UploadOnly") {
-                        let _guard = self.reconciliation_lock.lock().await;
-                        // Um evento atrasado pode chegar após a restauração do arquivo.
-                        if path.try_exists().map_err(|err| SyncError::Io(err.to_string()))? {
-                            return Ok(());
+                if cfg.sync_direction.eq_ignore_ascii_case("UploadOnly") {
+                    let _guard = self.reconciliation_lock.lock().await;
+                    fs::read_dir(&base).map_err(|e| SyncError::Io(e.to_string()))?;
+                    let entries = self
+                        .db
+                        .list_file_entries()
+                        .map_err(|e| SyncError::Queue(e.to_string()))?;
+                    for entry in entries {
+                        let local = Path::new(&entry.local_path);
+                        if !local.starts_with(&path)
+                            || scoped_key(&entry.s3_key, &cfg)
+                                .and_then(|key| safe_relative_path(key, &base))
+                                .is_err()
+                            || !path_within_sync_folder(local, &base)
+                            || is_excluded(local, &cfg.exclusion_patterns)
+                            || local
+                                .try_exists()
+                                .map_err(|err| SyncError::Io(err.to_string()))?
+                        {
+                            continue;
                         }
                         self.enqueue_and_notify(SyncOperation {
                             operation_type: SyncOperationType::Delete,
-                            s3_key,
-                            local_path: path.to_string_lossy().to_string(),
+                            s3_key: entry.s3_key,
+                            local_path: entry.local_path,
                             extra: entry.last_sync_etag,
                         })?;
-                    } else {
-                        self.poll_remote_changes().await?;
                     }
+                } else {
+                    self.poll_remote_changes().await?;
                 }
             }
             LocalFsEvent::Renamed { from, to } => {
@@ -762,9 +986,36 @@ impl SyncEngine {
     pub async fn poll_remote_changes(&self) -> Result<(), SyncError> {
         let _guard = self.reconciliation_lock.lock().await;
         if !self.network_detector.is_online() {
+            self.report_check(Verification::Waiting);
             return Ok(());
         }
+        self.report_check(Verification::Checking);
+        let result = async {
+            let _batch = self.batch_lock.lock().await;
+            if self.mass_review()?.is_some() {
+                return Ok(());
+            }
+            self.reconcile_remote(None).await?;
+            if self.rescan_needed.load(Ordering::SeqCst) && self.mass_review()?.is_none() {
+                self.scan_local_directory().await?;
+                self.rescan_needed.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        .await;
+        self.report_check(
+            if !self.network_detector.is_online() || self.mass_review()?.is_some() {
+                Verification::Waiting
+            } else if result.is_ok() {
+                Verification::Verified
+            } else {
+                Verification::Failed
+            },
+        );
+        result
+    }
 
+    async fn reconcile_remote(&self, approval: Option<&str>) -> Result<(), SyncError> {
         let (cfg, s3_client) = self.configured_s3()?;
         let direction = SyncDirection::from_config(&cfg);
         let is_upload_only = direction.is_upload_only();
@@ -805,6 +1056,9 @@ impl SyncEngine {
             .map(|review| (review.s3_key.clone(), review))
             .collect();
         let active_deletes = self.queue_manager.active_delete_keys()?;
+        if self.guard_scan(&cfg, &existing_entries, &remote_objects, &active_deletes, approval)? {
+            return Ok(());
+        }
         let mut seen_keys = HashSet::new();
 
         for s3_obj in &remote_objects {
@@ -819,20 +1073,14 @@ impl SyncEngine {
                 continue;
             };
             // Entradas antigas podem referir-se a um caminho sincronizado diferente.
-            let local_path = existing_entries
-                .get(&s3_obj.key)
+            let previous = existing_entries.get(&s3_obj.key);
+            let local_path = previous
+                .filter(|_| !s3_obj.key.ends_with('/'))
                 .map(|entry| PathBuf::from(&entry.local_path))
                 .unwrap_or(mapped_path);
             if !path_within_sync_folder(&local_path, &base)
                 || is_excluded(&local_path, &cfg.exclusion_patterns)
             {
-                continue;
-            }
-            // Ignorar marcadores de pasta do S3 (chaves terminadas em '/') criando apenas o diretório local
-            if s3_obj.key.ends_with('/') {
-                if !is_upload_only {
-                    let _ = ensure_dir_exists(&local_path);
-                }
                 continue;
             }
             if let Some(review) = queued_reviews.get(&s3_obj.key) {
@@ -846,6 +1094,12 @@ impl SyncEngine {
                 }
                 continue;
             }
+            if s3_obj.key.ends_with('/') {
+                if !is_upload_only {
+                    self.reconcile_folder_marker(direction, &local_path, previous, s3_obj)?;
+                }
+                continue;
+            }
             self.reconcile_file(
                 &cfg,
                 &s3_client,
@@ -853,7 +1107,8 @@ impl SyncEngine {
                 &local_path,
                 existing_entries.get(&s3_obj.key),
                 Some(s3_obj),
-            ).await?;
+            )
+            .await?;
         }
 
         for key in queued_reviews
@@ -876,8 +1131,21 @@ impl SyncEngine {
                     {
                         continue;
                     }
-                    self.reconcile_file(&cfg, &s3_client, s3_key, &local_path, Some(entry), None)
+                    if s3_key.ends_with('/') {
+                        self.clear_deletion_review(s3_key)?;
+                        self.finish_queued_delete(s3_key)?;
+                        self.status_monitor.remove_state(s3_key);
+                    } else {
+                        self.reconcile_file(
+                            &cfg,
+                            &s3_client,
+                            s3_key,
+                            &local_path,
+                            Some(entry),
+                            None,
+                        )
                         .await?;
+                    }
                 }
             }
         }
@@ -886,12 +1154,26 @@ impl SyncEngine {
     }
 
     pub async fn process_queue(self: &Arc<Self>) -> Result<(), SyncError> {
+        let _batch = self.batch_lock.lock().await;
+        if self.mass_review()?.is_some() {
+            return Ok(());
+        }
+        self.drain_checked_queue(None).await
+    }
+
+    async fn drain_checked_queue(
+        self: &Arc<Self>,
+        approval: Option<&str>,
+    ) -> Result<(), SyncError> {
         if !self.network_detector.is_online() {
             return Ok(());
         }
 
         let (cfg, s3_client) = self.configured_s3()?;
         let base = PathBuf::from(&cfg.local_path);
+        let Some(last_id) = self.guard_queue(&cfg, approval)? else {
+            return Ok(());
+        };
         let concurrency = cfg.max_concurrent_transfers.clamp(1, 16);
         let synced_in_batch = Arc::new(AtomicUsize::new(0));
 
@@ -902,7 +1184,7 @@ impl SyncEngine {
 
             let mut batch = Vec::with_capacity(concurrency);
             for _ in 0..concurrency {
-                match self.queue_manager.dequeue_next()? {
+                match self.queue_manager.dequeue_until(last_id)? {
                     Some(item) => batch.push(item),
                     None => break,
                 }
@@ -965,23 +1247,28 @@ impl SyncEngine {
 
                     if succeeded {
                         let _ = engine.queue_manager.mark_completed(item.id);
-                        let state =
-                            if matches!(item.operation.operation_type, SyncOperationType::Delete)
-                                && engine.has_deletion_review(&s3_key).unwrap_or(false)
-                            {
-                                SyncState::Pending
-                            } else {
-                                SyncState::Synced
-                            };
+                        let state = if engine.has_deletion_review(&s3_key).unwrap_or(false)
+                            || engine
+                                .pending_conflicts
+                                .lock()
+                                .unwrap()
+                                .contains_key(&item.operation.local_path)
+                        {
+                            SyncState::Pending
+                        } else {
+                            SyncState::Synced
+                        };
                         engine.status_monitor.set_state(&s3_key, state.clone());
                         engine.emit(
                             "sync:file-status-changed",
                             &FileStatusEvent {
                                 path: s3_key,
-                                state,
+                                state: state.clone(),
                             },
                         );
-                        synced_counter.fetch_add(1, Ordering::SeqCst);
+                        if state == SyncState::Synced {
+                            synced_counter.fetch_add(1, Ordering::SeqCst);
+                        }
                     } else {
                         let _ = engine.queue_manager.mark_failed(item.id, &last_error);
                         engine
@@ -1009,7 +1296,7 @@ impl SyncEngine {
             }
 
             for h in handles {
-                let _ = h.await;
+                h.await.map_err(|e| SyncError::Queue(e.to_string()))?;
             }
         }
 
@@ -1025,6 +1312,16 @@ impl SyncEngine {
         Ok(())
     }
 
+    fn record_transfer_usage(&self, config: &AppConfig, upload: bool, bytes: u64) {
+        if self
+            .db
+            .record_transfer(&crate::costs::transfer_scope(config), upload, bytes)
+            .is_err()
+        {
+            eprintln!("Could not persist local transfer usage");
+        }
+    }
+
     async fn execute_single_operation(
         &self,
         op: &SyncOperation,
@@ -1035,13 +1332,33 @@ impl SyncEngine {
         safe_relative_path(scoped_key(&op.s3_key, &cfg)?, base)?;
         if !path_within_sync_folder(Path::new(&op.local_path), base) {
             return Err(SyncError::Io(
-                tr("The path is outside the sync folder.", "Caminho fora da pasta de sincronização.").into(),
+                tr(
+                    "The path is outside the sync folder.",
+                    "Caminho fora da pasta de sincronização.",
+                )
+                .into(),
             ));
         }
         if op.extra.as_deref() != Some("deletion-review") && self.has_deletion_review(&op.s3_key)? {
             return Err(SyncError::Conflict(
-                tr("Deletion is awaiting review.", "Exclusão aguardando sua decisão.").into(),
+                tr(
+                    "Deletion is awaiting review.",
+                    "Exclusão aguardando sua decisão.",
+                )
+                .into(),
             ));
+        }
+        // Uma operação recuperada pode ser anterior ao conflito da varredura inicial.
+        if matches!(
+            op.operation_type,
+            SyncOperationType::Upload | SyncOperationType::Download
+        ) && self
+            .pending_conflicts
+            .lock()
+            .unwrap()
+            .contains_key(&op.local_path)
+        {
+            return Ok(());
         }
         match op.operation_type {
             SyncOperationType::Upload => {
@@ -1050,31 +1367,39 @@ impl SyncEngine {
                     return Ok(());
                 }
 
-                // Verificar conflito antes de enviar (Requisito 6.1, 8.4)
-                if let Ok(Some(mut entry)) = self.db.get_file_entry_by_key(&op.s3_key) {
-                    if let Ok(remote_info) = s3_client.head_object(&op.s3_key).await {
-                        if let Ok(local_md5) = compute_md5(&path) {
-                            let local_ref = entry
-                                .local_hash
-                                .as_deref()
-                                .or(entry.last_sync_etag.as_deref());
-                            if local_ref
-                                .map(|h| !local_md5.eq_ignore_ascii_case(h))
-                                .unwrap_or(true)
-                            {
-                                entry.local_modified_time = Some(Utc::now());
-                            }
-                        }
-                        if ConflictResolver::detect_conflict(&entry, &remote_info) {
-                            let resolver = ConflictResolver::new(base.to_path_buf());
-                            let info = resolver.resolve(&entry, &remote_info, s3_client).await?;
-                            self.record_conflict(&op.s3_key, &info);
-                        }
-                    }
-                }
-
+                let previous = self
+                    .db
+                    .get_file_entry_by_key(&op.s3_key)
+                    .map_err(|e| SyncError::Queue(e.to_string()))?;
+                let restoring = op.extra.as_deref() == Some("deletion-review");
+                let expected = previous
+                    .as_ref()
+                    .and_then(|entry| entry.last_sync_etag.as_deref());
                 let meta = fs::metadata(&path).map_err(|e| SyncError::Io(e.to_string()))?;
                 let file_size = meta.len();
+                let multipart = S3Client::requires_multipart(file_size);
+                let upload_only = SyncDirection::from_config(&cfg).is_upload_only();
+                // Evitar enviar todas as partes quando já há divergência. A condição
+                // na gravação continua obrigatória mesmo depois deste HEAD.
+                let observed = if !restoring && (multipart || (upload_only && expected.is_some())) {
+                    Some(match s3_client.head_object(&op.s3_key).await {
+                        Ok(remote) => Some(remote.etag),
+                        Err(S3Error::ObjectNotFound) => None,
+                        Err(err) => return Err(err.into()),
+                    })
+                } else {
+                    None
+                };
+                let expected = if upload_only && observed == Some(None) {
+                    None
+                } else {
+                    expected
+                };
+                let condition = if restoring {
+                    UploadGuard::Restore
+                } else {
+                    UploadGuard::Sync(expected)
+                };
 
                 self.emit(
                     "sync:transfer-progress",
@@ -1087,30 +1412,95 @@ impl SyncEngine {
                     },
                 );
 
-                let etag = if S3Client::requires_multipart(file_size) {
-                    let resume = self.db.get_multipart_state(&op.s3_key).ok().flatten();
+                let result = if observed
+                    .as_ref()
+                    .is_some_and(|etag| etag.as_deref() != expected)
+                {
+                    Err(S3Error::PreconditionFailed)
+                } else if multipart {
+                    let resume = if restoring {
+                        None
+                    } else {
+                        self.db.get_multipart_state(&op.s3_key).ok().flatten()
+                    };
                     let key_for_ev = op.s3_key.clone();
                     s3_client
-                        .upload_multipart_with_progress(&op.s3_key, &path, resume, |sent, total| {
-                            let pct = if total > 0 {
-                                ((sent.saturating_mul(100)) / total).min(100) as u8
-                            } else {
-                                100
-                            };
-                            self.emit(
-                                "sync:transfer-progress",
-                                &TransferProgressEvent {
-                                    path: key_for_ev.clone(),
-                                    operation: SyncOperationType::Upload,
-                                    bytes_transferred: sent,
-                                    total_bytes: total,
-                                    percent: pct,
-                                },
-                            );
-                        })
-                        .await?
+                        .upload_parts(
+                            &op.s3_key,
+                            &path,
+                            resume,
+                            |sent, total| {
+                                let pct = if total > 0 {
+                                    ((sent.saturating_mul(100)) / total).min(100) as u8
+                                } else {
+                                    100
+                                };
+                                self.emit(
+                                    "sync:transfer-progress",
+                                    &TransferProgressEvent {
+                                        path: key_for_ev.clone(),
+                                        operation: SyncOperationType::Upload,
+                                        bytes_transferred: sent,
+                                        total_bytes: total,
+                                        percent: pct,
+                                    },
+                                );
+                            },
+                            condition,
+                        )
+                        .await
                 } else {
-                    let res = s3_client.upload_file(&op.s3_key, &path).await?;
+                    s3_client.put_file(&op.s3_key, &path, condition).await
+                };
+                let (etag, hash) = match result {
+                    Ok(uploaded) => {
+                        self.record_transfer_usage(&cfg, true, file_size);
+                        uploaded
+                    }
+                    Err(S3Error::PreconditionFailed) if !restoring => {
+                        let hash = compute_md5(&path)?;
+                        let remote = match s3_client.head_object(&op.s3_key).await {
+                            Ok(remote) => remote,
+                            Err(S3Error::ObjectNotFound)
+                                if expected.is_some()
+                                    && matches!(
+                                        SyncDirection::from_config(&cfg),
+                                        SyncDirection::Bidirectional
+                                    ) =>
+                            {
+                                if let Some(entry) = &previous {
+                                    self.save_deletion_review(
+                                        entry,
+                                        None,
+                                        Some(hash),
+                                        false,
+                                        true,
+                                    )?;
+                                }
+                                return Ok(());
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
+                        if remote.etag != hash {
+                            let entry = FileEntry {
+                                size_bytes: file_size,
+                                local_modified_time: meta
+                                    .modified()
+                                    .ok()
+                                    .map(DateTime::<Utc>::from),
+                                ..Self::delete_review_entry(&op.s3_key, &op.local_path)
+                            };
+                            let info = ConflictResolver::new(base.to_owned())
+                                .resolve(&entry, &remote, s3_client)
+                                .await?;
+                            self.record_conflict(&op.s3_key, &remote.etag, &info);
+                            return Ok(());
+                        }
+                        (remote.etag, hash)
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                if !multipart {
                     self.emit(
                         "sync:transfer-progress",
                         &TransferProgressEvent {
@@ -1121,10 +1511,8 @@ impl SyncEngine {
                             percent: 100,
                         },
                     );
-                    res
-                };
-
-                let local_hash = compute_md5(&path).ok();
+                }
+                let local_hash = Some(hash);
                 let now = Utc::now();
                 let entry = FileEntry {
                     s3_key: op.s3_key.clone(),
@@ -1136,13 +1524,19 @@ impl SyncEngine {
                     local_modified_time: Some(now),
                     size_bytes: file_size,
                 };
-                let _ = self.db.upsert_file_entry(&entry);
+                self.db
+                    .upsert_file_entry(&entry)
+                    .map_err(|e| SyncError::Queue(e.to_string()))?;
                 self.status_monitor
                     .set_file_status(&op.s3_key, SyncState::Synced, file_size);
                 Ok(())
             }
             SyncOperationType::Download => {
                 let dest = PathBuf::from(&op.local_path);
+                if op.s3_key.ends_with('/') {
+                    let remote = s3_client.head_object(&op.s3_key).await?;
+                    return self.materialize_folder_marker(&dest, &remote);
+                }
                 self.emit(
                     "sync:transfer-progress",
                     &TransferProgressEvent {
@@ -1153,8 +1547,70 @@ impl SyncEngine {
                         percent: 15,
                     },
                 );
-                let etag = s3_client.download_file(&op.s3_key, &dest).await?;
-                let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                let (temp, etag, hash) = s3_client.stage_download(&op.s3_key, &dest).await?;
+                let size_bytes = temp
+                    .as_file()
+                    .metadata()
+                    .map_err(|e| SyncError::Io(e.to_string()))?
+                    .len();
+                self.record_transfer_usage(&cfg, false, size_bytes);
+                require_local_path(&dest, base)?;
+                let previous = self
+                    .db
+                    .get_file_entry_by_key(&op.s3_key)
+                    .map_err(|e| SyncError::Queue(e.to_string()))?;
+                let restoring = op.extra.as_deref() == Some("deletion-review");
+                let exists = dest
+                    .try_exists()
+                    .map_err(|e| SyncError::Io(e.to_string()))?;
+                if exists {
+                    let current = compute_md5(&dest)?;
+                    let reference = previous.as_ref().and_then(|entry| {
+                        entry
+                            .local_hash
+                            .as_deref()
+                            .or(entry.last_sync_etag.as_deref())
+                    });
+                    if current != hash && (restoring || reference != Some(current.as_str())) {
+                        let remote = s3_client.head_object(&op.s3_key).await?;
+                        let metadata =
+                            fs::metadata(&dest).map_err(|e| SyncError::Io(e.to_string()))?;
+                        let entry = FileEntry {
+                            size_bytes: metadata.len(),
+                            local_modified_time: metadata
+                                .modified()
+                                .ok()
+                                .map(DateTime::<Utc>::from),
+                            ..Self::delete_review_entry(&op.s3_key, &op.local_path)
+                        };
+                        let info =
+                            ConflictResolver::preserve_download(&entry, &remote, temp, &etag)?;
+                        self.record_conflict(&op.s3_key, &etag, &info);
+                        return Ok(());
+                    }
+                    if current != hash {
+                        temp.persist(&dest)
+                            .map_err(|e| SyncError::Io(e.to_string()))?;
+                    }
+                } else {
+                    if !restoring
+                        && matches!(
+                            SyncDirection::from_config(&cfg),
+                            SyncDirection::Bidirectional
+                        )
+                    {
+                        if let Some(entry) =
+                            previous.as_ref().filter(|e| e.last_sync_etag.is_some())
+                        {
+                            let remote = s3_client.head_object(&op.s3_key).await?;
+                            let changed = entry.last_sync_etag.as_deref() != Some(&remote.etag);
+                            self.save_deletion_review(entry, Some(&remote), None, false, changed)?;
+                            return Ok(());
+                        }
+                    }
+                    temp.persist_noclobber(&dest)
+                        .map_err(|e| SyncError::Io(e.to_string()))?;
+                }
                 self.emit(
                     "sync:transfer-progress",
                     &TransferProgressEvent {
@@ -1165,7 +1621,7 @@ impl SyncEngine {
                         percent: 100,
                     },
                 );
-                let local_hash = compute_md5(&dest).ok();
+                let local_hash = Some(hash);
                 let now = Utc::now();
                 let entry = FileEntry {
                     s3_key: op.s3_key.clone(),
@@ -1177,14 +1633,19 @@ impl SyncEngine {
                     local_modified_time: Some(now),
                     size_bytes,
                 };
-                let _ = self.db.upsert_file_entry(&entry);
+                self.db
+                    .upsert_file_entry(&entry)
+                    .map_err(|e| SyncError::Queue(e.to_string()))?;
                 self.status_monitor
                     .set_file_status(&op.s3_key, SyncState::Synced, size_bytes);
                 Ok(())
             }
             SyncOperationType::Delete => {
                 if let Some(etag) = op.extra.as_deref().filter(|etag| !etag.is_empty()) {
-                    match self.trash_remote_revision(&cfg, s3_client, &op.s3_key, etag).await {
+                    match self
+                        .trash_remote_revision(&cfg, s3_client, &op.s3_key, etag)
+                        .await
+                    {
                         Ok(()) => return self.finish_queued_delete(&op.s3_key),
                         Err(S3Error::PreconditionFailed | S3Error::ObjectNotFound) => {}
                         Err(err) => return Err(err.into()),
@@ -1225,7 +1686,13 @@ impl SyncEngine {
                         let path = PathBuf::from(&op.local_path);
                         if path.exists() {
                             // Fallback: fazer upload do arquivo local para o destino
-                            Some(s3_client.upload_file(dst_key, &path).await?)
+                            let etag = s3_client.upload_if_absent(dst_key, &path).await?;
+                            self.record_transfer_usage(
+                                &cfg,
+                                true,
+                                fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                            );
+                            Some(etag)
                         } else {
                             // Nem cópia nem upload possíveis — abortar sem excluir a origem
                             return Err(SyncError::Io(crate::language::localized_format!(
@@ -1239,8 +1706,11 @@ impl SyncEngine {
                 // Requisito 2.9: excluir a origem somente após destino confirmado
                 if let Err(e) = s3_client.delete_object(&op.s3_key).await {
                     return Err(SyncError::S3(crate::language::localized_format!(
-                        "Object copied to '{}', but the original '{}' could not be deleted: {}", "Objeto copiado para '{}', mas falha ao excluir original '{}': {}",
-                        dst_key, op.s3_key, e
+                        "Object copied to '{}', but the original '{}' could not be deleted: {}",
+                        "Objeto copiado para '{}', mas falha ao excluir original '{}': {}",
+                        dst_key,
+                        op.s3_key,
+                        e
                     )));
                 }
 
@@ -1291,12 +1761,18 @@ impl SyncEngine {
         }
     }
 
-    fn record_conflict(&self, s3_key: &str, info: &ConflictInfo) {
-        self.pending_conflicts
-            .lock()
-            .unwrap()
-            .insert(info.local_path.clone(), info.conflict_copy_path.clone());
+    fn record_conflict(&self, s3_key: &str, etag: &str, info: &ConflictInfo) {
+        self.pending_conflicts.lock().unwrap().insert(
+            info.local_path.clone(),
+            PendingConflict {
+                key: s3_key.into(),
+                copy: info.conflict_copy_path.clone(),
+                etag: etag.into(),
+            },
+        );
+        self.status_monitor.set_state(s3_key, SyncState::Pending);
         self.emit("conflict:detected", &ConflictEvent::new(s3_key, info));
+        self.emit_void("sync:health-changed");
     }
 
     pub(crate) fn scoped_local_path(
@@ -1315,7 +1791,11 @@ impl SyncEngine {
         require_local_path(&path, base)?;
         if path == base {
             return Err(SyncError::Io(
-                tr("The S3 key does not identify a file or subfolder.", "A chave S3 não identifica um arquivo ou subpasta.").into(),
+                tr(
+                    "The S3 key does not identify a file or subfolder.",
+                    "A chave S3 não identifica um arquivo ou subpasta.",
+                )
+                .into(),
             ));
         }
         Ok(path)
@@ -1331,31 +1811,77 @@ impl SyncEngine {
         let mut pending = self.pending_conflicts.lock().unwrap();
         let recorded = pending
             .get(local_path)
-            .filter(|path| path.as_str() == conflict_path)
+            .filter(|path| path.copy == conflict_path)
             .ok_or_else(|| {
-                SyncError::Conflict(tr("The conflict was not found or is out of date.", "Conflito não encontrado ou desatualizado.").into())
+                SyncError::Conflict(
+                    tr(
+                        "The conflict was not found or is out of date.",
+                        "Conflito não encontrado ou desatualizado.",
+                    )
+                    .into(),
+                )
             })?;
         let cfg = self.get_config();
         let base = Path::new(&cfg.local_path);
         let local = Path::new(local_path);
-        let copy = Path::new(recorded);
+        let copy = Path::new(&recorded.copy);
         require_local_path(local, base)?;
         require_local_path(copy, base)?;
+        let remote_hash = compute_md5(copy)?;
+        let size = fs::metadata(copy)
+            .map_err(|e| SyncError::Io(e.to_string()))?
+            .len();
         match strategy {
-            "local" if copy.exists() => {
-                fs::remove_file(copy).map_err(|err| SyncError::Io(err.to_string()))?;
-            }
             "remote" => {
                 fs::rename(copy, local).map_err(|err| SyncError::Io(err.to_string()))?;
             }
             "local" | "both" => {}
             _ => {
                 return Err(SyncError::Conflict(
-                    tr("Unknown resolution strategy.", "Estratégia de resolução desconhecida.").into(),
+                    tr(
+                        "Unknown resolution strategy.",
+                        "Estratégia de resolução desconhecida.",
+                    )
+                    .into(),
                 ))
             }
         }
+        let upload =
+            strategy != "remote" && !cfg.sync_direction.eq_ignore_ascii_case("DownloadOnly");
+        let now = Utc::now();
+        let entry = FileEntry {
+            last_sync_etag: Some(recorded.etag.clone()),
+            local_hash: Some(remote_hash),
+            last_sync_time: Some(now),
+            local_modified_time: if upload { None } else { Some(now) },
+            size_bytes: size,
+            sync_state: if upload {
+                SyncState::Pending
+            } else {
+                SyncState::Synced
+            },
+            ..Self::delete_review_entry(&recorded.key, local_path)
+        };
+        self.db
+            .upsert_file_entry(&entry)
+            .map_err(|e| SyncError::Queue(e.to_string()))?;
+        if upload {
+            self.enqueue_and_notify(SyncOperation {
+                operation_type: SyncOperationType::Upload,
+                s3_key: recorded.key.clone(),
+                local_path: local_path.into(),
+                extra: None,
+            })?;
+        } else {
+            self.status_monitor
+                .set_file_status(&recorded.key, SyncState::Synced, size);
+        }
+        if strategy == "local" {
+            fs::remove_file(copy).map_err(|err| SyncError::Io(err.to_string()))?;
+        }
         pending.remove(local_path);
+        drop(pending);
+        self.emit_void("sync:health-changed");
         Ok(())
     }
 
@@ -1363,21 +1889,11 @@ impl SyncEngine {
     pub async fn scan_local_directory(&self) -> Result<(), SyncError> {
         let cfg = self.get_config();
         let base = PathBuf::from(&cfg.local_path);
-        if !base.exists() {
-            return Ok(());
-        }
-
         let mut stack = vec![base.clone()];
         while let Some(dir) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+            let entries = fs::read_dir(&dir).map_err(|e| SyncError::Io(e.to_string()))?;
             for entry_res in entries {
-                let entry = match entry_res {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
+                let entry = entry_res.map_err(|e| SyncError::Io(e.to_string()))?;
                 let path = entry.path();
                 if !path_within_sync_folder(&path, &base) {
                     continue;
@@ -1393,7 +1909,7 @@ impl SyncEngine {
                     if name.contains("(conflito-") || name.ends_with(".tmp") {
                         continue;
                     }
-                    let _ = self.process_local_event(LocalFsEvent::Modified(path)).await;
+                    Box::pin(self.process_local_event(LocalFsEvent::Modified(path))).await?;
                 }
             }
         }
@@ -1404,6 +1920,11 @@ impl SyncEngine {
     pub async fn retry_file(self: &Arc<Self>, s3_key: &str) -> Result<(), SyncError> {
         let cfg = self.get_config();
         let local_path = self.scoped_local_path(s3_key, &cfg)?;
+        if self.queue_manager.retry_failed(Some(s3_key))? > 0
+            || self.queue_manager.has_unfinished_operation(s3_key)?
+        {
+            return self.process_queue().await;
+        }
 
         let op_type = if local_path.exists() {
             match self.db.get_file_entry_by_key(s3_key) {
@@ -1447,15 +1968,13 @@ impl SyncEngine {
             .map(|f| f.path)
             .collect();
 
-        if errored_keys.is_empty() {
-            return Ok(0);
-        }
-
         let cfg = self.get_config();
-
-        let mut count = 0usize;
+        let mut count = self.queue_manager.requeue_failed_items()?;
 
         for s3_key in errored_keys {
+            if self.queue_manager.has_unfinished_operation(&s3_key)? {
+                continue;
+            }
             let local_path = self.scoped_local_path(&s3_key, &cfg)?;
             let op_type = if local_path.exists() {
                 SyncOperationType::Upload
@@ -1473,7 +1992,9 @@ impl SyncEngine {
             }
         }
 
-        self.process_queue().await?;
+        if count > 0 {
+            self.process_queue().await?;
+        }
         Ok(count)
     }
 
@@ -1501,7 +2022,11 @@ impl SyncEngine {
         let base = PathBuf::from(&cfg.local_path);
         if cfg.local_path.trim().is_empty() {
             return Err(SyncError::Config(
-                tr("The local folder is not configured.", "Pasta local não configurada.").to_string(),
+                tr(
+                    "The local folder is not configured.",
+                    "Pasta local não configurada.",
+                )
+                .to_string(),
             ));
         }
 
@@ -1529,9 +2054,9 @@ impl SyncEngine {
             let Some(file_name) = src.file_name() else {
                 continue;
             };
-            let file_name = file_name
-                .to_str()
-                .ok_or_else(|| SyncError::Io(tr("Invalid filename.", "Nome de arquivo inválido.").into()))?;
+            let file_name = file_name.to_str().ok_or_else(|| {
+                SyncError::Io(tr("Invalid filename.", "Nome de arquivo inválido.").into())
+            })?;
             let dest = safe_relative_path(file_name, &target_dir)?;
             require_local_path(&dest, &base)?;
             if src != dest {
@@ -1624,6 +2149,7 @@ impl SyncEngine {
             .download_object_version(s3_key, version_id, &dest)
             .await?;
         let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        self.record_transfer_usage(&cfg, false, size_bytes);
         let now = Utc::now();
         let local_hash = compute_md5(&dest).ok();
         let entry = FileEntry {
@@ -1657,13 +2183,19 @@ impl SyncEngine {
     ) -> Result<String, SyncError> {
         let clean_name = folder_name.trim().trim_matches('/').trim_matches('\\');
         if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
-            return Err(SyncError::Io(tr("Invalid folder name.", "Nome de pasta inválido.").to_string()));
+            return Err(SyncError::Io(
+                tr("Invalid folder name.", "Nome de pasta inválido.").to_string(),
+            ));
         }
         let cfg = self.get_config();
         let base = PathBuf::from(&cfg.local_path);
         if cfg.local_path.trim().is_empty() {
             return Err(SyncError::Config(
-                tr("The local folder is not configured.", "Pasta local não configurada.").to_string(),
+                tr(
+                    "The local folder is not configured.",
+                    "Pasta local não configurada.",
+                )
+                .to_string(),
             ));
         }
 
@@ -1680,7 +2212,12 @@ impl SyncEngine {
         Ok(format!("{}/", rel_key))
     }
 
-    fn enqueue_manual_delete(&self, cfg: &AppConfig, key: &str, path: &Path) -> Result<Option<i64>, SyncError> {
+    fn enqueue_manual_delete(
+        &self,
+        cfg: &AppConfig,
+        key: &str,
+        path: &Path,
+    ) -> Result<Option<i64>, SyncError> {
         let etag = self
             .db
             .get_file_entry_by_key(key)
@@ -1701,6 +2238,7 @@ impl SyncEngine {
     pub async fn delete_file_and_sync(self: &Arc<Self>, s3_key: &str) -> Result<(), SyncError> {
         // A tela já confirmou esta operação; não classificá-la novamente durante o polling.
         let _guard = self.reconciliation_lock.lock().await;
+        self.require_unpaused()?;
         let cfg = self.get_config();
         let local_path = self.scoped_local_path(s3_key, &cfg)?;
         self.clear_deletion_review(s3_key)?;
@@ -1722,6 +2260,7 @@ impl SyncEngine {
         new_s3_key: &str,
     ) -> Result<String, SyncError> {
         let _guard = self.reconciliation_lock.lock().await;
+        self.require_unpaused()?;
         let normalized_new = new_s3_key.trim().to_string();
         let cfg = self.get_config();
         let base = Path::new(&cfg.local_path);
@@ -1774,6 +2313,7 @@ impl SyncEngine {
         s3_keys: &[String],
     ) -> Result<usize, SyncError> {
         let _guard = self.reconciliation_lock.lock().await;
+        self.require_unpaused()?;
         let cfg = self.get_config();
         let paths = s3_keys
             .iter()
@@ -1783,7 +2323,10 @@ impl SyncEngine {
         for (s3_key, local_path) in s3_keys.iter().zip(paths) {
             require_local_path(&local_path, Path::new(&cfg.local_path))?;
             self.clear_deletion_review(s3_key)?;
-            if self.enqueue_manual_delete(&cfg, s3_key, &local_path)?.is_some() {
+            if self
+                .enqueue_manual_delete(&cfg, s3_key, &local_path)?
+                .is_some()
+            {
                 count += 1;
             }
             self.status_monitor.remove_state(s3_key);
@@ -1916,6 +2459,205 @@ mod tests {
     use proptest::prelude::*;
 
     #[tokio::test]
+    async fn health_requires_complete_checks_and_recovers_after_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let queue = Arc::new(QueueManager::new(&db));
+        let (client, mock) = S3Client::new_mock("bucket", None);
+        let network = NetworkDetector::new();
+        let engine = SyncEngine::new(
+            AppConfig {
+                local_path: dir.path().to_string_lossy().into_owned(),
+                ..AppConfig::default()
+            },
+            Some(client),
+            db,
+            queue.clone(),
+            Arc::new(StatusMonitor::default()),
+            network.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        engine.running.store(true, Ordering::SeqCst);
+        assert_eq!(engine.health().state, GlobalSyncState::Syncing);
+        engine.poll_remote_changes().await.unwrap();
+        let first = engine.health();
+        assert_eq!(first.state, GlobalSyncState::UpToDate);
+        assert!(first.last_success.is_some());
+        mock.lock().unwrap().fail_auth = true;
+        assert!(engine.poll_remote_changes().await.is_err());
+        engine.status_monitor.set_state("done", SyncState::Synced);
+        assert_eq!(engine.health().state, GlobalSyncState::Error);
+        assert_eq!(engine.health().last_success, first.last_success);
+        network.set_online(false);
+        engine.poll_remote_changes().await.unwrap();
+        assert_eq!(engine.health().state, GlobalSyncState::Offline);
+        network.set_online(true);
+        assert_eq!(engine.health().state, GlobalSyncState::Syncing);
+        mock.lock().unwrap().fail_auth = false;
+        engine.poll_remote_changes().await.unwrap();
+        assert_eq!(engine.health().state, GlobalSyncState::UpToDate);
+
+        let op = SyncOperation {
+            operation_type: SyncOperationType::Upload,
+            s3_key: "file".into(),
+            local_path: dir.path().join("file").to_string_lossy().into_owned(),
+            extra: None,
+        };
+        queue.enqueue(op.clone()).unwrap();
+        assert_eq!(engine.health().queue.pending_count, 1);
+        assert_eq!(engine.health().state, GlobalSyncState::Syncing);
+        let item = queue.dequeue_next().unwrap().unwrap();
+        assert_eq!(engine.health().state, GlobalSyncState::Syncing);
+        queue.mark_failed(item.id, "failed").unwrap();
+        engine.poll_remote_changes().await.unwrap();
+        assert_eq!(engine.health().state, GlobalSyncState::Error);
+        queue.enqueue(op).unwrap();
+        let retry = queue.dequeue_next().unwrap().unwrap();
+        queue.mark_completed(retry.id).unwrap();
+        assert_eq!(engine.health().state, GlobalSyncState::UpToDate);
+        assert_eq!(queue.requeue_failed_items().unwrap(), 0);
+
+        let entry = SyncEngine::delete_review_entry("file", "file");
+        engine
+            .save_deletion_review(&entry, None, None, false, false)
+            .unwrap();
+        engine.status_monitor.clear_all();
+        assert!(engine.health().needs_review);
+        assert_ne!(engine.health().state, GlobalSyncState::UpToDate);
+        engine.clear_deletion_review("file").unwrap();
+        dir.close().unwrap();
+        assert!(engine.poll_remote_changes().await.is_err());
+        assert_eq!(engine.health().verification, Verification::Failed);
+        assert_eq!(engine.health().state, GlobalSyncState::Error);
+    }
+
+    #[tokio::test]
+    async fn upload_conflict_waits_for_choice_and_rechecks_the_reviewed_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let queue = Arc::new(QueueManager::new(&db));
+        let (client, mock) = S3Client::new_mock("bucket", Some(db.clone()));
+        let engine = Arc::new(SyncEngine::new(
+            AppConfig {
+                local_path: dir.path().to_string_lossy().into_owned(),
+                sync_direction: "Bidirectional".into(),
+                ..AppConfig::default()
+            },
+            Some(client.clone()),
+            db.clone(),
+            queue,
+            Arc::new(StatusMonitor::default()),
+            NetworkDetector::new(),
+            Arc::new(RecordingEmitter::default()),
+        ));
+        let path = dir.path().join("file.txt");
+        let op = SyncOperation {
+            s3_key: "file.txt".into(),
+            local_path: path.to_string_lossy().into_owned(),
+            operation_type: SyncOperationType::Upload,
+            extra: None,
+        };
+        fs::write(&path, b"base").unwrap();
+        engine
+            .execute_single_operation(&op, &client, dir.path())
+            .await
+            .unwrap();
+        let other = tempfile::NamedTempFile::new().unwrap();
+        fs::write(other.path(), b"remote").unwrap();
+        client.upload_file("file.txt", other.path()).await.unwrap();
+        fs::write(&path, b"local").unwrap();
+        engine
+            .execute_single_operation(&op, &client, dir.path())
+            .await
+            .unwrap();
+        let conflict = || {
+            engine.pending_conflicts.lock().unwrap()[&op.local_path]
+                .copy
+                .clone()
+        };
+        let first = conflict();
+        assert_eq!(fs::read(&first).unwrap(), b"remote");
+        assert_eq!(fs::read(&path).unwrap(), b"local");
+        assert_eq!(mock.lock().unwrap().objects["file.txt"].bytes, b"remote");
+        engine
+            .resolve_conflict_action("both", &op.local_path, &first)
+            .unwrap();
+        fs::write(other.path(), b"newer").unwrap();
+        client.upload_file("file.txt", other.path()).await.unwrap();
+        engine.process_queue().await.unwrap();
+        let second = conflict();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), b"remote");
+        assert_eq!(fs::read(&second).unwrap(), b"newer");
+        assert_eq!(mock.lock().unwrap().objects["file.txt"].bytes, b"newer");
+        engine
+            .resolve_conflict_action("local", &op.local_path, &second)
+            .unwrap();
+        engine.process_queue().await.unwrap();
+        assert_eq!(mock.lock().unwrap().objects["file.txt"].bytes, b"local");
+        assert!(engine.pending_conflicts.lock().unwrap().is_empty());
+        client.delete_object("file.txt").await.unwrap();
+        fs::write(&path, b"another edit").unwrap();
+        engine
+            .execute_single_operation(&op, &client, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(engine.deletion_reviews().unwrap().len(), 1);
+        assert!(mock.lock().unwrap().objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_synced_folder_marker_requires_review() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::new_in_memory().unwrap();
+        let queue = Arc::new(QueueManager::new(&db));
+        let (client, _) = S3Client::new_mock("test-bucket", None);
+        let engine = SyncEngine::new(
+            AppConfig {
+                local_path: root.path().to_str().unwrap().into(),
+                sync_direction: "Bidirectional".into(),
+                ..AppConfig::default()
+            },
+            Some(client.clone()),
+            db,
+            queue,
+            Arc::new(StatusMonitor::default()),
+            NetworkDetector::new(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let marker = tempfile::NamedTempFile::new().unwrap();
+        let key = "folder/";
+        client.upload_file(key, marker.path()).await.unwrap();
+        let folder = root.path().join("folder");
+
+        engine.poll_remote_changes().await.unwrap();
+        assert!(folder.is_dir());
+
+        for restore in [true, false] {
+            fs::remove_dir(&folder).unwrap();
+            engine
+                .process_local_event(LocalFsEvent::Deleted(folder.clone()))
+                .await
+                .unwrap();
+            engine.poll_remote_changes().await.unwrap();
+            assert!(!folder.exists());
+            let reviews = engine.deletion_reviews().unwrap();
+            assert_eq!(reviews.len(), 1);
+            assert_eq!(reviews[0].s3_key, key);
+            engine.resolve_deletion(&reviews[0], restore).await.unwrap();
+            assert_eq!(folder.is_dir(), restore);
+            assert!(engine.deletion_reviews().unwrap().is_empty());
+        }
+
+        engine.poll_remote_changes().await.unwrap();
+        assert!(!folder.exists());
+        assert!(matches!(
+            client.head_object(key).await,
+            Err(S3Error::ObjectNotFound)
+        ));
+    }
+
+    #[tokio::test]
     async fn manual_operations_respect_sync_boundaries() {
         let root = tempfile::tempdir().unwrap();
         let db = Database::new_in_memory().unwrap();
@@ -1978,15 +2720,19 @@ mod tests {
         assert_eq!(fs::read(&copy).unwrap(), b"remote");
         assert_eq!(queue.count_pending().unwrap(), 0);
 
-        engine.record_conflict("team/keep.txt", &ConflictInfo {
-            file_name: "keep.txt".into(),
-            local_path: local.to_str().unwrap().into(),
-            conflict_copy_path: copy.to_str().unwrap().into(),
-            local_modified: Utc::now(),
-            remote_modified: Utc::now(),
-            local_size_bytes: 5,
-            remote_size_bytes: 6,
-        });
+        engine.record_conflict(
+            "team/keep.txt",
+            "remote-etag",
+            &ConflictInfo {
+                file_name: "keep.txt".into(),
+                local_path: local.to_str().unwrap().into(),
+                conflict_copy_path: copy.to_str().unwrap().into(),
+                local_modified: Utc::now(),
+                remote_modified: Utc::now(),
+                local_size_bytes: 5,
+                remote_size_bytes: 6,
+            },
+        );
         engine
             .resolve_conflict_action("remote", local.to_str().unwrap(), copy.to_str().unwrap())
             .unwrap();

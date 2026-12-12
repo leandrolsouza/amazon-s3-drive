@@ -1,4 +1,11 @@
 const paths = {
+ overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+ transfer: "M7 20V4L2 9m5-5 5 5m5-5v16l5-5m-5 5-5-5",
+ sun: "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1",
+ moon: "M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z",
+ more: "M5 12h.5m6.5 0h.5m6.5 0h.5",
+ eye: "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+ trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
  bucket: "M4 6c0 1.7 3.6 3 8 3s8-1.3 8-3-3.6-3-8-3-8 1.3-8 3Zm0 0 1.5 12c0 1.7 2.9 3 6.5 3s6.5-1.3 6.5-3L20 6",
  settings: "M4 7h16M4 17h16M9 4v6m6 4v6",
  terminal: "m5 6 5 5-5 5m8 2h6",

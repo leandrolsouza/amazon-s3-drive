@@ -18,10 +18,61 @@ const config = {
   notifications: { sync_complete_enabled: true, conflict_enabled: true, error_enabled: true },
 };
 
+const verified = {
+  has_failed_operations: false,
+  running: true, state: "UpToDate", verification: "Verified",
+  last_success: "2026-01-01T12:00:00Z", needs_review: false,
+  queue: { pending_count: 0, is_full: false },
+} as const;
+
 describe("UI state and recovery", () => {
   beforeEach(() => {
     useSyncStore.getState().resetStore();
     vi.mocked(invoke).mockReset().mockResolvedValue(null);
+  });
+
+  it("opens the failed items from the overview and shows live transfer progress", async () => {
+    useSyncStore.getState().setConfig(config);
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === "get_sync_running") return true;
+      if (command === "get_sync_status") return [
+        { path: "broken.csv", state: { type: "Error", message: "offline" }, size_bytes: 100, last_modified: null },
+        { path: "active.csv", state: { type: "Syncing" }, size_bytes: 100, last_modified: null },
+      ];
+      return null;
+    });
+    useSyncStore.getState().setTransferProgress({
+      path: "active.csv", operation: "Upload", percent: 42, bytes_transferred: 42, total_bytes: 100,
+    });
+    render(<App />);
+    await screen.findByTestId("file-item-broken.csv");
+    fireEvent.click(screen.getByRole("button", { name: "Visão geral" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 Erros" }));
+    expect(screen.getByText("offline")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Em andamento · 1" }));
+    expect(screen.getByRole("progressbar")).toHaveAttribute("value", "42");
+  });
+
+  it("opens the same deletion drawer from the notification and compact banner", async () => {
+    useSyncStore.getState().setConfig(config);
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_sync_running") return true;
+      if (command === "get_deletion_reviews") return [{
+        s3_key: "docs/pending.txt", local_path: "/test/docs/pending.txt", deleted_side: "local",
+        other_side_changed: false, remote_etag: null, local_hash: null,
+      }];
+      return null;
+    });
+    render(<App />);
+    const notification = await screen.findByTestId("notification-deletions");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(within(notification).getByRole("button", { name: "Revisar exclusões" }));
+    expect(within(screen.getByRole("dialog")).getByText("pending.txt")).toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Fechar" }));
+    fireEvent.click(within(screen.getByRole("region", { name: "Revisar exclusões" })).getByRole("button", { name: "Revisar exclusões" }));
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(within(screen.getByRole("dialog")).getByText("pending.txt")).toBeInTheDocument();
   });
 
   it("keeps the current folder, filter and inspected object across workspace navigation", async () => {
@@ -78,9 +129,30 @@ describe("UI state and recovery", () => {
     expect(label()).toBe("Sem conexão");
     useSyncStore.getState().setOnline(true);
     useSyncStore.getState().updateFileStatus("sample.txt", { type: "Synced" });
+    expect(label()).toBe("Estado indisponível");
+    useSyncStore.getState().setHealth(verified);
     expect(label()).toBe("Atualizado");
     useSyncStore.getState().setCredentialAlert("Credenciais inválidas");
     expect(label()).toBe("Verifique as credenciais");
+  });
+
+  it("requires a successful check and an empty queue before showing up to date", () => {
+    const { setConfig, setHealth, updateFileStatus } = useSyncStore.getState();
+    const label = () => syncPresentation(useSyncStore.getState()).text;
+    setConfig(config);
+    setHealth({ ...verified, verification: "Checking" });
+    expect(label()).toBe("Verificando…");
+    setHealth({ ...verified, state: "Error", verification: "Failed" });
+    updateFileStatus("finished.txt", { type: "Synced" });
+    expect(label()).toBe("Falha na verificação");
+    setHealth({ ...verified, needs_review: true });
+    expect(label()).toBe("Revisão necessária");
+    setHealth({ ...verified, queue: { pending_count: 1, is_full: false } });
+    expect(label()).toBe("Sincronizando");
+    setHealth(verified);
+    expect(label()).toBe("Atualizado");
+    setHealth(null);
+    expect(label()).toBe("Estado indisponível");
   });
 
   it("shows active sync files in the status bar across screens", async () => {

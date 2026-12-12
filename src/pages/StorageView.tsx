@@ -78,7 +78,7 @@ export function StorageView() {
               </div>
             </dl>
             <StorageCostForecast
-              key={JSON.stringify([config?.aws_region, config?.storage_class, config?.endpoint_url])}
+              key={JSON.stringify([config?.bucket_name, config?.aws_region, config?.storage_class, config?.endpoint_url])}
               region={config?.aws_region ?? ""}
               customEndpoint={Boolean(config?.endpoint_url?.trim())}
               storageUsd={storageAnalytics.estimated_monthly_usd}

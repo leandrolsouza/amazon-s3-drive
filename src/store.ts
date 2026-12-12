@@ -6,6 +6,7 @@ import {
   GlobalSyncState,
   QueueStats,
   SyncErrorEvent,
+  SyncHealth,
   SyncState,
   TransferProgressEvent,
   computeFrontendGlobalState,
@@ -14,6 +15,8 @@ import {
 export interface SyncStoreState {
   config: AppConfig | null;
   globalState: GlobalSyncState;
+  health: SyncHealth | null;
+  setHealth: (health: SyncHealth | null) => void;
   fileStatuses: FileStatus[];
   transferProgress: Record<string, TransferProgressEvent>;
   queueStats: QueueStats;
@@ -46,6 +49,7 @@ export interface SyncStoreState {
 const initialState = {
   config: null,
   globalState: "UpToDate" as GlobalSyncState,
+  health: null,
   fileStatuses: [],
   transferProgress: {} as Record<string, TransferProgressEvent>,
   queueStats: { pending_count: 0, is_full: false },
@@ -60,6 +64,7 @@ const initialState = {
 
 export function syncScope(config: AppConfig | null) {
   return JSON.stringify([
+    config?.connection_id || "legacy",
     config?.bucket_name.trim(),
     config?.local_path.trim(),
     config?.s3_prefix?.replace(/^\/+|\/+$/g, "") || "",
@@ -70,13 +75,24 @@ export function syncScope(config: AppConfig | null) {
 
 export const useSyncStore = create<SyncStoreState>((set) => ({
   ...initialState,
-  setSyncRunning: (syncRunning) => set({ syncRunning }),
+  setSyncRunning: (syncRunning) => set((prev) => ({
+    syncRunning,
+    health: prev.syncRunning === syncRunning ? prev.health : null,
+  })),
+  setHealth: (health) => set(health ? {
+    health,
+    syncRunning: health.running,
+    isOnline: health.state !== "Offline",
+    globalState: health.state,
+    queueStats: health.queue,
+  } : { health: null }),
   setSyncAction: (syncAction) => set({ syncAction }),
 
   setConfig: (config) => set((previous) => {
     if (previous.config && syncScope(previous.config) !== syncScope(config)) {
       return {
         config,
+        health: null,
         fileStatuses: [],
         conflicts: [],
         errors: [],

@@ -1,14 +1,17 @@
 use crate::language::tr;
+mod account_switch;
 mod buckets;
 pub mod config_parser;
 pub mod conflict_resolver;
+mod connections;
 mod costs;
-mod language;
 pub mod credentials_manager;
 pub mod db;
 pub mod file_watcher;
+mod language;
 pub mod models;
 pub mod network_detector;
+mod preview;
 pub mod queue_manager;
 pub mod s3_client;
 mod site_publisher;
@@ -102,8 +105,13 @@ fn apply_os_autostart(enabled: bool) {
 
 #[tauri::command]
 fn save_config(config: AppConfig, state: State<'_, AppState>) -> Result<(), String> {
-    let _lifecycle = state.primary_lifecycle.try_lock()
-        .map_err(|_| tr("Wait for the current sync state change to finish.", "Aguarde a mudança de estado da sincronização.").to_string())?;
+    let _lifecycle = state.primary_lifecycle.try_lock().map_err(|_| {
+        tr(
+            "Wait for the current sync state change to finish.",
+            "Aguarde a mudança de estado da sincronização.",
+        )
+        .to_string()
+    })?;
     let _configuration = state.buckets.lock_configuration();
     if let Err(errs) = ConfigParser::validate(&config) {
         let msg = errs
@@ -115,19 +123,50 @@ fn save_config(config: AppConfig, state: State<'_, AppState>) -> Result<(), Stri
     }
 
     state.buckets.check_primary(&config)?;
+    let old = state.config_parser.load().map_err(|e| e.to_string())?;
+    let connection_id = config
+        .connection_id
+        .as_deref()
+        .unwrap_or(connections::LEGACY);
+    let mut connection = connections::get(&state.db, connection_id)?;
+    let authentication_changed = connection.use_iam_role != config.use_iam_role
+        || connection.endpoint_url != config.endpoint_url
+        || connection.force_path_style != config.force_path_style;
+    if authentication_changed
+        && (connection_id != connections::LEGACY || state.buckets.uses_connection(connection_id)?)
+    {
+        return Err(tr(
+            "Add a new connection to change its endpoint or authentication mode.",
+            "Adicione uma nova conexão para mudar o endpoint ou o modo de autenticação.",
+        )
+        .into());
+    }
+    if old.connection_id != config.connection_id && state.sync_engine.is_running() {
+        return Err(tr(
+            "Pause sync before changing its connection.",
+            "Pause a sincronização antes de mudar sua conexão.",
+        )
+        .into());
+    }
     if state.sync_engine.is_running()
         && sync_engine::config_fingerprint(&config)
             != sync_engine::config_fingerprint(&state.sync_engine.get_config())
     {
-        return Err(tr("Pause the primary sync before changing its destination or folder.", "Pause a sincronização principal antes de mudar seu destino ou pasta.").into());
+        return Err(tr(
+            "Pause the primary sync before changing its destination or folder.",
+            "Pause a sincronização principal antes de mudar seu destino ou pasta.",
+        )
+        .into());
     }
 
     let local_dir = PathBuf::from(&config.local_path);
     if !local_dir.exists() {
         std::fs::create_dir_all(&local_dir).map_err(|e| {
             crate::language::localized_format!(
-                "Invalid or inaccessible local folder path '{}': {}", "Caminho da pasta local inválido ou inacessível '{}': {}",
-                config.local_path, e
+                "Invalid or inaccessible local folder path '{}': {}",
+                "Caminho da pasta local inválido ou inacessível '{}': {}",
+                config.local_path,
+                e
             )
         })?;
     }
@@ -137,12 +176,22 @@ fn save_config(config: AppConfig, state: State<'_, AppState>) -> Result<(), Stri
         .save(&config)
         .map_err(|e| e.to_string())?;
     apply_os_autostart(config.launch_on_startup);
+    if connection_id == connections::LEGACY {
+        connection.aws_region = config.aws_region.clone();
+        connection.use_iam_role = config.use_iam_role;
+        connection.endpoint_url = config.endpoint_url.clone();
+        connection.force_path_style = config.force_path_style;
+        connections::put(&state.db, &connection)?;
+    }
     state.sync_engine.reload_config(config);
     Ok(())
 }
 
 #[tauri::command]
-fn save_credentials(creds: AwsCredentials, state: State<'_, AppState>) -> Result<(), String> {
+async fn save_credentials(
+    creds: AwsCredentials,
+    state: State<'_, AppState>,
+) -> Result<models::CredentialsSaveResult, String> {
     if let Err(errs) = CredentialsManager::validate_format(&creds) {
         let msg = errs
             .iter()
@@ -151,7 +200,7 @@ fn save_credentials(creds: AwsCredentials, state: State<'_, AppState>) -> Result
             .join("; ");
         return Err(msg);
     }
-    state.creds_manager.store(&creds).map_err(|e| e.to_string())
+    account_switch::save(creds, &state).await
 }
 
 #[tauri::command]
@@ -166,11 +215,16 @@ async fn test_connection(state: State<'_, AppState>) -> Result<(), String> {
             use_iam_role: true,
         }
     } else {
-        state
-            .creds_manager
+        CredentialsManager::for_connection(config.connection_id.as_deref())
             .load()
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| tr("AWS credentials are not configured.", "Credenciais AWS não configuradas.").to_string())?
+            .ok_or_else(|| {
+                tr(
+                    "AWS credentials are not configured.",
+                    "Credenciais AWS não configuradas.",
+                )
+                .to_string()
+            })?
     };
     creds.region = config.aws_region.clone();
 
@@ -194,7 +248,10 @@ async fn test_connection(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn delete_credentials(state: State<'_, AppState>) -> Result<(), String> {
-    state.creds_manager.delete().map_err(|e| e.to_string())
+    let config = state.config_parser.load().map_err(|e| e.to_string())?;
+    CredentialsManager::for_connection(config.connection_id.as_deref())
+        .delete()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -244,10 +301,11 @@ async fn start_engine(
 }
 
 async fn sync_client(
-    credentials: &CredentialsManager,
+    _credentials: &CredentialsManager,
     config: &AppConfig,
     db: Option<Database>,
 ) -> Result<S3Client, String> {
+    let scoped_credentials = CredentialsManager::for_connection(config.connection_id.as_deref());
     let mut creds = if config.use_iam_role {
         AwsCredentials {
             access_key_id: String::new(),
@@ -257,10 +315,16 @@ async fn sync_client(
             use_iam_role: true,
         }
     } else {
-        credentials
+        scoped_credentials
             .load()
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| tr("AWS credentials are not configured.", "Credenciais AWS não configuradas.").to_string())?
+            .ok_or_else(|| {
+                tr(
+                    "AWS credentials are not configured.",
+                    "Credenciais AWS não configuradas.",
+                )
+                .to_string()
+            })?
     };
 
     creds.region = config.aws_region.clone();
@@ -301,12 +365,20 @@ fn get_sync_status(state: State<'_, AppState>) -> Vec<FileStatus> {
 
 #[tauri::command]
 fn get_last_file_sync_time(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    state.sync_engine.last_file_sync_time().map_err(|err| err.to_string())
+    state
+        .sync_engine
+        .last_file_sync_time()
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 fn get_global_state(state: State<'_, AppState>) -> GlobalSyncState {
-    state.sync_engine.status_monitor().global_state()
+    state.sync_engine.health().state
+}
+
+#[tauri::command]
+fn get_sync_health(state: State<'_, AppState>) -> sync_engine::SyncHealth {
+    state.sync_engine.health()
 }
 
 #[tauri::command]
@@ -375,14 +447,30 @@ $dlg.ShowNewFolderButton = $true
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dlg.SelectedPath
 }
-"#.replace("__DIALOG_TITLE__", tr("Select the local folder for Amazon S3 Drive", "Selecione a pasta local para o Amazon S3 Drive"));
+"#
+        .replace(
+            "__DIALOG_TITLE__",
+            tr(
+                "Select the local folder for Amazon S3 Drive",
+                "Selecione a pasta local para o Amazon S3 Drive",
+            ),
+        );
         let output = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|_| tr("Could not open the folder picker.", "Não foi possível abrir o seletor de pastas."))?;
+            .map_err(|_| {
+                tr(
+                    "Could not open the folder picker.",
+                    "Não foi possível abrir o seletor de pastas.",
+                )
+            })?;
         if !output.status.success() {
-            return Err(tr("Could not open the folder picker.", "Não foi possível abrir o seletor de pastas.").into());
+            return Err(tr(
+                "Could not open the folder picker.",
+                "Não foi possível abrir o seletor de pastas.",
+            )
+            .into());
         }
         let selected = String::from_utf8_lossy(&output.stdout)
             .trim_end_matches(['\r', '\n'])
@@ -403,7 +491,11 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 fn open_local_folder(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let configured = state.sync_engine.get_config().local_path;
     if configured.trim().is_empty() || path != configured {
-        return Err(tr("The path must be the configured sync folder.", "O caminho deve ser a pasta de sincronização configurada.").into());
+        return Err(tr(
+            "The path must be the configured sync folder.",
+            "O caminho deve ser a pasta de sincronização configurada.",
+        )
+        .into());
     }
     open_folder(Path::new(&configured))
 }
@@ -412,7 +504,8 @@ fn open_folder(p: &Path) -> Result<(), String> {
     if !p.exists() {
         std::fs::create_dir_all(&p).map_err(|e| {
             crate::language::localized_format!(
-                "Could not create or open folder '{}': {}", "Não foi possível criar/abrir a pasta '{}': {}",
+                "Could not create or open folder '{}': {}",
+                "Não foi possível criar/abrir a pasta '{}': {}",
                 p.display(),
                 e
             )
@@ -451,7 +544,8 @@ fn open_file_in_os(s3_key: String, state: State<'_, AppState>) -> Result<(), Str
         .map_err(|err| err.to_string())?;
     if !local_path.exists() {
         return Err(crate::language::localized_format!(
-            "The local file does not yet exist at '{}'.", "O arquivo local ainda não existe em '{}'.",
+            "The local file does not yet exist at '{}'.",
+            "O arquivo local ainda não existe em '{}'.",
             local_path.display()
         ));
     }
@@ -567,7 +661,14 @@ $dlg.Multiselect = $true
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     $dlg.FileNames | ForEach-Object { Write-Output $_ }
 }
-"#.replace("__DIALOG_TITLE__", tr("Select files to import into Amazon S3 Drive", "Selecione arquivo(s) para importar no Amazon S3 Drive"));
+"#
+        .replace(
+            "__DIALOG_TITLE__",
+            tr(
+                "Select files to import into Amazon S3 Drive",
+                "Selecione arquivo(s) para importar no Amazon S3 Drive",
+            ),
+        );
         if let Ok(output) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -595,6 +696,34 @@ async fn import_files_to_drive(
         .import_external_files(&paths, target_subfolder.as_deref())
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_local_file(
+    s3_key: String,
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let unavailable = "Preview unavailable";
+    let cfg = state.sync_engine.get_config();
+    let entry = state
+        .db
+        .get_file_entry_by_key(&s3_key)
+        .ok()
+        .flatten()
+        .ok_or(unavailable)?;
+    let path = state
+        .sync_engine
+        .scoped_local_path(&s3_key, &cfg)
+        .map_err(|_| unavailable)?;
+    if path != Path::new(&entry.local_path) {
+        return Err(unavailable.into());
+    }
+    tauri::async_runtime::spawn_blocking(move || preview::read(&path))
+        .await
+        .ok()
+        .flatten()
+        .map(tauri::ipc::Response::new)
+        .ok_or_else(|| unavailable.into())
 }
 
 #[tauri::command]
@@ -672,7 +801,21 @@ $dlg.FileName = "s3-drive-profile.json"
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dlg.FileName
 }
-"#.replace("__DIALOG_TITLE__", tr("Export Amazon S3 Drive Configuration Profile", "Exportar Perfil de Configuração do Amazon S3 Drive")).replace("__DIALOG_FILTER__", tr("JSON Profile (*.json)|*.json", "Perfil JSON (*.json)|*.json"));
+"#
+        .replace(
+            "__DIALOG_TITLE__",
+            tr(
+                "Export Amazon S3 Drive Configuration Profile",
+                "Exportar Perfil de Configuração do Amazon S3 Drive",
+            ),
+        )
+        .replace(
+            "__DIALOG_FILTER__",
+            tr(
+                "JSON Profile (*.json)|*.json",
+                "Perfil JSON (*.json)|*.json",
+            ),
+        );
         if let Ok(output) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -708,7 +851,21 @@ $dlg.Filter = "__DIALOG_FILTER__"
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dlg.FileName
 }
-"#.replace("__DIALOG_TITLE__", tr("Import Amazon S3 Drive Configuration Profile", "Importar Perfil de Configuração do Amazon S3 Drive")).replace("__DIALOG_FILTER__", tr("JSON Profile (*.json)|*.json", "Perfil JSON (*.json)|*.json"));
+"#
+        .replace(
+            "__DIALOG_TITLE__",
+            tr(
+                "Import Amazon S3 Drive Configuration Profile",
+                "Importar Perfil de Configuração do Amazon S3 Drive",
+            ),
+        )
+        .replace(
+            "__DIALOG_FILTER__",
+            tr(
+                "JSON Profile (*.json)|*.json",
+                "Perfil JSON (*.json)|*.json",
+            ),
+        );
         if let Ok(output) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -719,8 +876,9 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 return Ok(None);
             }
             let raw = std::fs::read_to_string(&source).map_err(|e| e.to_string())?;
-            let mut imported: AppConfig =
-                serde_json::from_str(&raw).map_err(|e| crate::language::localized_format!("Invalid JSON: {}", "JSON inválido: {}", e))?;
+            let mut imported: AppConfig = serde_json::from_str(&raw).map_err(|e| {
+                crate::language::localized_format!("Invalid JSON: {}", "JSON inválido: {}", e)
+            })?;
             imported.notifications.error_enabled = true;
             ConfigParser::validate(&imported).map_err(|errors| {
                 errors
@@ -793,36 +951,75 @@ fn get_storage_analytics(state: State<'_, AppState>) -> Result<StorageAnalytics,
 #[tauri::command]
 async fn get_s3_public_prices(state: State<'_, AppState>) -> Result<costs::PublicPrices, String> {
     let config = state.sync_engine.get_config();
-    if config.endpoint_url.as_deref().is_some_and(|url| !url.trim().is_empty()) {
-        return Err(tr("AWS rates are unavailable for custom endpoints.", "Tarifas AWS indisponíveis para endpoints personalizados.").into());
+    if config
+        .endpoint_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+    {
+        return Err(tr(
+            "AWS rates are unavailable for custom endpoints.",
+            "Tarifas AWS indisponíveis para endpoints personalizados.",
+        )
+        .into());
     }
     costs::public_prices(&config.aws_region, &config.storage_class).await
 }
 
 #[tauri::command]
+fn get_local_transfer_usage(state: State<'_, AppState>) -> Result<costs::TransferUsage, String> {
+    let config = state.sync_engine.get_config();
+    state
+        .db
+        .monthly_transfer_usage(&costs::transfer_scope(&config))
+        .map_err(|_| {
+            tr(
+                "Could not load local usage.",
+                "Não foi possível carregar o consumo local.",
+            )
+            .into()
+        })
+}
+
+#[tauri::command]
 async fn get_s3_monthly_spend(state: State<'_, AppState>) -> Result<costs::MonthlySpend, String> {
     let config = state.sync_engine.get_config();
-    if config.endpoint_url.as_deref().is_some_and(|url| !url.trim().is_empty()) {
-        return Err(tr("AWS billing is unavailable for custom endpoints.", "Faturamento AWS indisponível para endpoints personalizados.").into());
+    if config
+        .endpoint_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+    {
+        return Err(tr(
+            "AWS billing is unavailable for custom endpoints.",
+            "Faturamento AWS indisponível para endpoints personalizados.",
+        )
+        .into());
     }
     let creds = if config.use_iam_role {
         None
     } else {
         Some(
-            state
-                .creds_manager
+            CredentialsManager::for_connection(config.connection_id.as_deref())
                 .load()
-                .map_err(|_| tr("AWS credentials are unavailable.", "Credenciais AWS indisponíveis."))?
-                .ok_or(tr("AWS credentials are not configured.", "Credenciais AWS não configuradas."))?,
+                .map_err(|_| {
+                    tr(
+                        "AWS credentials are unavailable.",
+                        "Credenciais AWS indisponíveis.",
+                    )
+                })?
+                .ok_or(tr(
+                    "AWS credentials are not configured.",
+                    "Credenciais AWS não configuradas.",
+                ))?,
         )
     };
     costs::monthly_spend(creds).await
 }
 
 pub fn run() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_window_state::StateFlags;
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             tray::show_main_window(app);
         }))
@@ -833,6 +1030,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            language::load();
             let config_parser = Arc::new(ConfigParser::default_location());
             if !config_parser.exists() {
                 let _ = config_parser.create_empty();
@@ -845,6 +1043,8 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&app_dir);
             let db_path = app_dir.join("sync.db");
             let db = Database::new(&db_path).expect("Failed to initialize SQLite database");
+
+            connections::initialize(&db, &initial_config, &app_dir)?;
 
             let queue_manager = Arc::new(QueueManager::new(&db));
             let network_detector = NetworkDetector::new();
@@ -868,8 +1068,7 @@ pub fn run() {
                 emitter,
             ));
 
-            language::load();
-            let _ = tray::setup_system_tray(app.handle(), status_monitor);
+            let _ = tray::setup_system_tray(app.handle(), Arc::clone(&sync_engine));
 
             let buckets = Arc::new(buckets::BucketCatalog::new(db.clone(), app_dir)?);
             buckets.restore_enabled(Arc::clone(&config_parser), Arc::clone(&creds_manager))?;
@@ -890,10 +1089,16 @@ pub fn run() {
             let WindowEvent::CloseRequested { api, .. } = event else {
                 return;
             };
-            if window.label() != "main" || window.app_handle().tray_by_id(tray::MAIN_TRAY_ID).is_none() {
+            if window.label() != "main"
+                || window.app_handle().tray_by_id(tray::MAIN_TRAY_ID).is_none()
+            {
                 return;
             }
-            if window.state::<AppState>().sync_engine.get_config().close_to_tray
+            if window
+                .state::<AppState>()
+                .sync_engine
+                .get_config()
+                .close_to_tray
                 && window.hide().is_ok()
             {
                 api.prevent_close();
@@ -901,6 +1106,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            connections::list_aws_connections,
+            connections::save_aws_connection,
             language::get_language,
             language::set_language,
             updater::check_app_update,
@@ -917,6 +1124,7 @@ pub fn run() {
             get_sync_status,
             get_last_file_sync_time,
             get_global_state,
+            get_sync_health,
             get_sync_running,
             get_queue_stats,
             resolve_conflict,
@@ -933,6 +1141,7 @@ pub fn run() {
             clear_sync_logs,
             open_files_dialog,
             import_files_to_drive,
+            preview_local_file,
             get_object_details,
             list_object_versions,
             restore_object_version,
@@ -946,8 +1155,10 @@ pub fn run() {
             batch_presigned_urls,
             get_storage_analytics,
             get_s3_public_prices,
+            get_local_transfer_usage,
             get_s3_monthly_spend,
             buckets::list_sync_buckets,
+            buckets::approve_mass_review,
             buckets::discover_s3_buckets,
             buckets::create_s3_bucket,
             buckets::add_sync_bucket,
@@ -965,6 +1176,37 @@ pub fn run() {
             site_publisher::sources::browse_site_source,
             site_publisher::sources::preview_site_source,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    let mut stopping = false;
+    let ready = Arc::new(AtomicBool::new(false));
+    app.run(move |handle, event| {
+        let tauri::RunEvent::ExitRequested { api, code, .. } = event else {
+            return;
+        };
+        // O atualizador já encerrou os motores antes de solicitar o reinício.
+        if code == Some(tauri::RESTART_EXIT_CODE) || ready.load(Ordering::Acquire) {
+            return;
+        }
+        api.prevent_exit();
+        if stopping {
+            return;
+        }
+        stopping = true;
+        let handle = handle.clone();
+        let ready = Arc::clone(&ready);
+        tauri::async_runtime::spawn(async move {
+            let state = handle.state::<AppState>();
+            let shutdown = async {
+                let _primary = state.primary_lifecycle.lock().await;
+                let _catalog = state.buckets.lifecycle.write().await;
+                tokio::join!(state.sync_engine.stop(), state.buckets.stop_for_update())
+            };
+            // Um único prazo para todos os buckets. Itens interrompidos voltam à fila no início.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), shutdown).await;
+            ready.store(true, Ordering::Release);
+            handle.exit(code.unwrap_or(0));
+        });
+    });
 }

@@ -7,43 +7,85 @@ const KEYRING_SERVICE: &str = "amazon-s3-drive";
 const KEYRING_USER: &str = "aws-credentials";
 
 #[derive(Debug, Clone, Default)]
-pub struct CredentialsManager;
+pub struct CredentialsManager {
+    connection_id: Option<String>,
+}
 
 impl CredentialsManager {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
-    fn entry() -> Result<keyring::Entry, CredError> {
-        keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-            .map_err(|_| CredError::Keyring(tr("The system keyring is unavailable.", "Cofre de credenciais indisponível.").into()))
+    pub fn for_connection(id: Option<&str>) -> Self {
+        Self {
+            connection_id: id.filter(|id| *id != "legacy").map(str::to_owned),
+        }
+    }
+
+    fn keyring_user(&self) -> String {
+        self.connection_id.as_ref().map_or_else(
+            || KEYRING_USER.to_owned(),
+            |id| format!("aws-connection-{id}"),
+        )
+    }
+
+    fn entry(&self) -> Result<keyring::Entry, CredError> {
+        keyring::Entry::new(KEYRING_SERVICE, &self.keyring_user()).map_err(|_| {
+            CredError::Keyring(
+                tr(
+                    "The system keyring is unavailable.",
+                    "Cofre de credenciais indisponível.",
+                )
+                .into(),
+            )
+        })
     }
 
     pub fn store(&self, creds: &AwsCredentials) -> Result<(), CredError> {
         let json =
             serde_json::to_string(creds).map_err(|e| CredError::Serialization(e.to_string()))?;
-        Self::entry()?.set_password(&json).map_err(|_| {
-            CredError::Keyring(tr("Could not save credentials to the system keyring.", "Não foi possível salvar as credenciais no cofre.").into())
+        self.entry()?.set_password(&json).map_err(|_| {
+            CredError::Keyring(
+                tr(
+                    "Could not save credentials to the system keyring.",
+                    "Não foi possível salvar as credenciais no cofre.",
+                )
+                .into(),
+            )
         })
     }
 
     pub fn load(&self) -> Result<Option<AwsCredentials>, CredError> {
-        match Self::entry()?.get_password() {
-            Ok(json) => serde_json::from_str(&json)
-                .map(Some)
-                .map_err(|_| CredError::Serialization(tr("The stored credentials are invalid.", "Credenciais armazenadas inválidas.").into())),
+        match self.entry()?.get_password() {
+            Ok(json) => serde_json::from_str(&json).map(Some).map_err(|_| {
+                CredError::Serialization(
+                    tr(
+                        "The stored credentials are invalid.",
+                        "Credenciais armazenadas inválidas.",
+                    )
+                    .into(),
+                )
+            }),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err(CredError::Keyring(
-                tr("Could not read credentials from the system keyring.", "Não foi possível ler as credenciais do cofre.").into(),
+                tr(
+                    "Could not read credentials from the system keyring.",
+                    "Não foi possível ler as credenciais do cofre.",
+                )
+                .into(),
             )),
         }
     }
 
     pub fn delete(&self) -> Result<(), CredError> {
-        match Self::entry()?.delete_password() {
+        match self.entry()?.delete_password() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(CredError::Keyring(
-                tr("Could not remove credentials from the system keyring.", "Não foi possível remover as credenciais do cofre.").into(),
+                tr(
+                    "Could not remove credentials from the system keyring.",
+                    "Não foi possível remover as credenciais do cofre.",
+                )
+                .into(),
             )),
         }
     }
@@ -66,7 +108,11 @@ impl CredentialsManager {
             if creds.secret_access_key.chars().count() != 40 {
                 errors.push(ValidationError {
                     field: "secret_access_key".to_string(),
-                    reason: tr("Secret Access Key must contain exactly 40 characters.", "Secret Access Key deve conter exatamente 40 caracteres.").to_string(),
+                    reason: tr(
+                        "Secret Access Key must contain exactly 40 characters.",
+                        "Secret Access Key deve conter exatamente 40 caracteres.",
+                    )
+                    .to_string(),
                 });
             }
         }
@@ -75,8 +121,11 @@ impl CredentialsManager {
         if !region_re.is_match(&creds.region) {
             errors.push(ValidationError {
                 field: "region".to_string(),
-                reason: tr("Invalid AWS region format (e.g. us-east-1, sa-east-1).", "AWS Region inválida (deve seguir o formato ex: us-east-1, sa-east-1).")
-                    .to_string(),
+                reason: tr(
+                    "Invalid AWS region format (e.g. us-east-1, sa-east-1).",
+                    "AWS Region inválida (deve seguir o formato ex: us-east-1, sa-east-1).",
+                )
+                .to_string(),
             });
         }
 
@@ -93,6 +142,25 @@ impl CredentialsManager {
             .test_access()
             .await
             .map_err(|e| CredError::AccessDenied(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod connection_scope_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_credentials_keep_their_entry_and_accounts_have_distinct_entries() {
+        let legacy = CredentialsManager::new().keyring_user();
+        assert_eq!(
+            legacy,
+            CredentialsManager::for_connection(Some("legacy")).keyring_user()
+        );
+        let personal = CredentialsManager::for_connection(Some("personal")).keyring_user();
+        let work = CredentialsManager::for_connection(Some("work")).keyring_user();
+        assert_ne!(personal, work);
+        assert_ne!(personal, legacy);
+        assert_ne!(work, legacy);
     }
 }
 

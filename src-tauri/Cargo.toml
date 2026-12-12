@@ -1,6 +1,6 @@
 [package]
 name = "amazon-s3-drive"
-version = "0.5.2"
+version = "0.6.0"
 description = "Amazon S3 Drive — Desktop bidirectional S3 sync application"
 authors = ["Amazon S3 Drive Team"]
 edition = "2021"
@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = "1"
+aws-sdk-sts = "1"
 aws-sdk-cloudformation = "1"
 mime_guess = "2"
 aws-credential-types = "1"

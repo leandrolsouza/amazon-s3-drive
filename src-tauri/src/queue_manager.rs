@@ -69,17 +69,21 @@ impl QueueManager {
 
     /// Retorna o próximo item pendente em ordem cronológica (FIFO) e marca como 'Processing'.
     pub fn dequeue_next(&self) -> Result<Option<QueueItem>, QueueError> {
+        self.dequeue_until(i64::MAX)
+    }
+
+    pub(crate) fn dequeue_until(&self, last_id: i64) -> Result<Option<QueueItem>, QueueError> {
         let conn = self.conn.lock().unwrap();
         let item_opt = conn
             .query_row(
                 r#"
                 SELECT id, operation_type, s3_key, local_path, extra, created_at, retry_count, error_message
                 FROM sync_queue
-                WHERE state = 'Pending'
+                WHERE state = 'Pending' AND id <= ?1
                 ORDER BY created_at ASC, id ASC
                 LIMIT 1
                 "#,
-                [],
+                [last_id],
                 |row| Self::row_to_item(row),
             )
             .optional()
@@ -99,7 +103,14 @@ impl QueueManager {
     pub fn mark_completed(&self, id: i64) -> Result<(), QueueError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE sync_queue SET state = 'Completed' WHERE id = ?1",
+            "UPDATE sync_queue SET state = 'Completed' WHERE id = ?1 OR
+             (state = 'Failed' AND id < ?1 AND EXISTS (
+                SELECT 1 FROM sync_queue AS done WHERE done.id = ?1
+                  AND done.s3_key = sync_queue.s3_key
+                  AND done.operation_type = sync_queue.operation_type
+                  AND done.local_path = sync_queue.local_path
+                  AND done.extra IS sync_queue.extra
+             ))",
             params![id],
         )
         .map_err(|e| QueueError::Database(e.to_string()))?;
@@ -217,12 +228,16 @@ impl QueueManager {
     /// Chamado quando a conectividade de rede é restaurada, para que falhas transitórias
     /// (timeout, erro de conexão) sejam automaticamente re-tentadas sem intervenção do usuário.
     pub fn requeue_failed_items(&self) -> Result<usize, QueueError> {
+        self.retry_failed(None)
+    }
+
+    pub(crate) fn retry_failed(&self, key: Option<&str>) -> Result<usize, QueueError> {
         let conn = self.conn.lock().unwrap();
         let affected = conn
             .execute(
-                "UPDATE sync_queue SET state = 'Pending', error_message = NULL \
-                 WHERE state = 'Failed'",
-                [],
+                "UPDATE sync_queue SET state = 'Pending', error_message = NULL
+                 WHERE state = 'Failed' AND (?1 IS NULL OR s3_key = ?1)",
+                [key],
             )
             .map_err(|e| QueueError::Database(e.to_string()))?;
         Ok(affected as usize)

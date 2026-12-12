@@ -15,11 +15,12 @@ export function filesNeedingAttention(
 }
 
 export function BucketActivitySummary({
-  bucket, prefix, lastSync, activeCount, attentionCount, filter, onFilter,
+  bucket, prefix, lastSync, lastCheck, activeCount, attentionCount, filter, onFilter,
 }: {
   bucket: string;
   prefix: string | null;
   lastSync?: string | null;
+  lastCheck?: string | null;
   activeCount: number;
   attentionCount: number;
   filter: string;
@@ -35,6 +36,7 @@ export function BucketActivitySummary({
     <section className="bucket-activity-summary" aria-label={t("Bucket activity summary")}>
       <div className="bucket-activity-location">
         <strong className="mono truncate" title={location}>{location}</strong>
+        {lastCheck && <span>{t("Last successful check: {0}", new Date(lastCheck).toLocaleString(locale))}</span>}
         <span>{t("Last recorded file sync: {0}", lastSyncLabel)}</span>
       </div>
       <div className="segmented-filter">
